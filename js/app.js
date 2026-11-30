@@ -97,6 +97,7 @@ async function boot() {
   await fixBluLoan();
   await fixUsdCash();
   await fixBuys();
+  await fixBlu0909();
   await absorbSms();
   if (!S.settings.obligations) { S.settings.obligations = [{ label: 'صندوق مریم', amount: 4e6, until: '1405-11' }]; await saveSettings(); }
   // What «زندگی من» sent earlier (bills, monthly hours) is on this device already; show it before the next pull.
@@ -544,6 +545,26 @@ async function fixBlu0904() {
   if (food && food.status === 'pending') add.push({ ...food, desc: 'غذا', type: 'expense', cat: 'food', status: 'ok', smsAuto: false });
   if (add.length) await putTx(add);
   S.settings.fixBlu0904 = true;
+  await saveSettings();
+}
+
+// One-off (1405/09/09): Blu's statement 1–9 Azar matches every record except 22,600 (the SMS-balance gap):
+// four card-to-card payments without their 1,100 fee (7 and 8 Azar), the automatic mobile bill of 8,200
+// (5 Azar) and a 10,000 card-reader purchase (6 Azar). The 1,106,200 card-to-card of 9 Azar 17:01 comes
+// with its SMS; its 1,450 fee is then caught by the SMS-balance check.
+async function fixBlu0909() {
+  if (S.settings.fixBlu0909) return;
+  const ids = ['sms-80751c580ddacbf1b003', 'sms-0aa0c1896488a9f85699', 'sms-4314f759dc8776ec935b', 'sms-8e5906671759d9ae2e88'];
+  const pays = ids.map(id => S.tx.find(t => t.id === id)).filter(Boolean);
+  if (pays.length < ids.length) return;
+  const now = new Date().toISOString(), at = (d, h, m) => fromJalali(1405, 9, d, h, m).toISOString();
+  const base = { cp: '', ctx: 'personal', src: 'manual', created: now, updated: now, status: 'ok', dir: 'out', type: 'expense' };
+  const add = [
+    { ...base, id: 'blu0909-bill', ts: at(5, 20, 31), amount: 8200, desc: 'قبض موبایل (خودکار)', cat: 'digital' },
+    { ...base, id: 'blu0909-pos', ts: at(6, 11, 55), amount: 10000, desc: 'خرید کوچک با کارت‌خوان', cat: 'other' },
+  ].filter(x => !S.tx.some(t => t.id === x.id));
+  await putTx([...pays.filter(t => !t.c2c).map(t => ({ ...t, c2c: true })), ...add]);
+  S.settings.fixBlu0909 = true;
   await saveSettings();
 }
 
