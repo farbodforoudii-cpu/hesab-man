@@ -98,6 +98,7 @@ async function boot() {
   await fixUsdCash();
   await fixBuys();
   await fixBlu0909();
+  await fixBlu0913();
   await absorbSms();
   if (!S.settings.obligations) { S.settings.obligations = [{ label: 'صندوق مریم', amount: 4e6, until: '1405-11' }]; await saveSettings(); }
   // What «زندگی من» sent earlier (bills, monthly hours) is on this device already; show it before the next pull.
@@ -568,6 +569,23 @@ async function fixBlu0909() {
   await saveSettings();
 }
 
+// One-off (1405/09/13): Blu's statement 9–13 Azar matches every record except 21,205: nine card-to-card
+// payments were read as card purchases, so their fees (11,300 in all) were missing, and a 32,505 refund
+// of 12 Azar 11:45 had no SMS.
+async function fixBlu0913() {
+  if (S.settings.fixBlu0913) return;
+  const ids = ['sms-6534d887374d4b99c032', 'sms-1f061d51d37c85dffc48', 'sms-2a8b3b36a430ad2fe9b0', 'sms-1bd1d75d213b25d4b3c2', 'sms-3667f4211eebb6f251f4',
+    'sms-9048de1520c54058549d', 'sms-289d25b26930afffe6e7', 'sms-5aab437753e84c92fe80', 'sms-ac216c363203cce1c735'];
+  const pays = ids.map(id => S.tx.find(t => t.id === id)).filter(Boolean);
+  if (pays.length < ids.length) return;
+  const now = new Date().toISOString();
+  const add = [{ id: 'blu0913-refund', ts: fromJalali(1405, 9, 12, 11, 45).toISOString(), dir: 'in', amount: 32505, desc: 'برگشت پول از بانک', cp: '', type: 'reimburse', cat: null, ctx: 'personal', src: 'manual', created: now, updated: now, status: 'ok' }]
+    .filter(x => !S.tx.some(t => t.id === x.id));
+  await putTx([...pays.filter(t => !t.c2c).map(t => ({ ...t, c2c: true })), ...add]);
+  S.settings.fixBlu0913 = true;
+  await saveSettings();
+}
+
 // 5 Azar: Blu cash loan of 55,000,000 (interest waived), 2,275,000 of fees and tax stamp taken at once;
 // one repayment of 55,000,000 due 5 Dey. The 2,500,000 tip of 4 Azar was card-to-card (Blu's SMS balance).
 async function fixBluLoan() {
@@ -665,6 +683,15 @@ async function absorbSms() {
   const has = new Set(S.tx.filter(t => t.sms).map(t => t.sms));
   const L = sync.smsList().filter(s => !done[s.id] && !has.has(s.id) && !S.tx.some(t => t.id === 'sms-' + s.id) && s.date && s.time && s.amount > 0);
   const put = [];
+  // Card-to-card or card purchase, read from Blu's own balances: when the SMS before this one printed a
+  // balance, (balance before − amount − balance after) is what the bank took on top; if that equals the
+  // card-to-card fee for this amount, the payment was card-to-card. Any bank move without an SMS in
+  // between breaks the equality, so nothing is guessed.
+  const ALL = sync.smsList().filter(s => s.bal != null && s.date && s.time).sort((a, b) => smsTs(a) - smsTs(b));
+  const isC2c = s => { const i = ALL.findIndex(x => x.id === s.id), p = i > 0 ? ALL[i - 1] : null;
+    if (!p || s.dir !== 'out' || s.bal == null) return false;
+    const fee = Math.round(p.bal - s.amount - s.bal);
+    return fee > 0 && fee === c2cFee(s.amount); };
   for (const s of L) {
     const ts = smsTs(s);
     if (ts.toISOString() < S.settings.startDate) { done[s.id] = 'old'; continue; }
@@ -676,10 +703,11 @@ async function absorbSms() {
     }
     const same = pool.filter(t => t.dir === s.dir && !t.sms && !t.feeOf && !isRound(t) && Math.abs(t.amount - s.amount) < 1 && Math.abs(new Date(t.ts) - ts) < 36 * 36e5)
       .sort((a, b) => Math.abs(new Date(a.ts) - ts) - Math.abs(new Date(b.ts) - ts))[0];
-    if (same) { put.push({ ...same, sms: s.id, ts: ts.toISOString(), timeSet: true }); done[s.id] = same.id; continue; }
+    if (same) { put.push({ ...same, sms: s.id, ts: ts.toISOString(), timeSet: true, ...(isC2c(s) ? { c2c: true } : {}) }); done[s.id] = same.id; continue; }
     const g = smsGuess(s, ts), ex = expected(s, ts);
     if (ex) S.settings.expect = S.settings.expect.filter(y => y !== ex);
     const tx = { id: 'sms-' + s.id, ts: ts.toISOString(), amount: s.amount, ...g, dir: s.dir, src: 'sms', sms: s.id, smsAuto: true, created: now };
+    if (isC2c(s)) tx.c2c = true;
     if (tx.type !== 'expense') tx.cat = null;
     if (!tx.where) delete tx.where;
     put.push(tx); done[s.id] = tx.id;
