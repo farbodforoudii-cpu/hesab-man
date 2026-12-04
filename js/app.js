@@ -100,6 +100,7 @@ async function boot() {
   await fixBlu0909();
   await fixBlu0913();
   await absorbSms();
+  await reportGordan();
   if (!S.settings.obligations) { S.settings.obligations = [{ label: 'صندوق مریم', amount: 4e6, until: '1405-11' }]; await saveSettings(); }
   // What «زندگی من» sent earlier (bills, monthly hours) is on this device already; show it before the next pull.
   if (sync.state.key) render();
@@ -713,11 +714,86 @@ async function absorbSms() {
     put.push(tx); done[s.id] = tx.id;
   }
   if (put.length) await putTx(put);
+  await chainGaps();
   const gap = await checkSmsBalance();
   if (L.length || JSON.stringify(gap) !== JSON.stringify(S.settings.smsGap ?? null)) {
     S.settings.smsDone = done; S.settings.smsGap = gap;
     await saveSettings();
     render();
+  }
+}
+
+// Gordan pays a month's students around the 18th of the next month. Each such receipt here (work income named
+// «گردان») is sent to «زندگی من» for the month before it arrived (or its own month, when one was set), once per
+// month and amount; there it closes that month, so the money-ahead plan stops waiting for it.
+async function reportGordan() {
+  if (!sync.state.key || !canEdit()) return;
+  const sent = { ...(S.settings.gordanSent || {}) }, by = {};
+  for (const t of S.tx) {
+    if (t.dir !== 'in' || t.type !== 'income_work' || t.status !== 'ok' || !/گردان/.test(t.desc || '')) continue;
+    const m = t.period || shiftMonth(monthKey(new Date(t.ts)), -1);
+    (by[m] ||= { amount: 0, id: t.id }).amount += t.amount;
+  }
+  let changed = false;
+  for (const [m, x] of Object.entries(by)) {
+    if (m < '1405-08' || sent[m] === x.amount) continue;
+    await sync.gordanPaid(m, x.amount, x.id); sent[m] = x.amount; changed = true;
+  }
+  if (changed) { S.settings.gordanSent = sent; await saveSettings(); }
+}
+
+// Bank moves that came with no SMS (an automatic bill, a refund, Blu's monthly profit, a lost SMS), found
+// from Blu's own numbers: between two SMS, balance after = balance before ± the amount (− the fee of a
+// card-to-card). Whatever is left over moved without an SMS, between those two moments, to the toman.
+// SMS of the same minute are read as one step (their order is unknown). If the app already has records
+// without SMS in that stretch (a fee, a bill typed by hand, a fix), they count first; only what is still
+// missing becomes a «منتظر» record with the exact amount, for the user to name. It counts in the balance at
+// once, so the app's balance equals the bank's after every SMS. Starts after the last statement checked.
+const CHAIN_FROM = '1405-09-13 02:24';
+async function chainGaps() {
+  const from = S.settings.chainFrom || CHAIN_FROM, seen = { ...(S.settings.chainSeen || {}) };
+  const L = sync.smsList().filter(x => x.bal != null && x.date && x.time && x.amount > 0);
+  const steps = [];
+  for (const x of L) { const k = `${x.date} ${x.time}`, last = steps[steps.length - 1]; if (last && last.k === k) last.list.push(x); else steps.push({ k, list: [x] }); }
+  const add = [], now = new Date().toISOString();
+  // The balance after a step: with several SMS in one minute, the printed balance nearest to what the step should end at.
+  const endOf = (st, prev) => { const want = prev + st.list.reduce((a, x) => a + (x.dir === 'in' ? x.amount : -x.amount), 0);
+    return st.list.map(x => x.bal).sort((a, b) => Math.abs(a - want) - Math.abs(b - want))[0]; };
+  let before = steps.length ? steps[0].list[steps[0].list.length - 1].bal : 0;
+  for (let i = 1; i < steps.length; i++) {
+    const P = steps[i - 1], C = steps[i];
+    const prev = before, after = C.list.length > 1 ? endOf(C, prev) : C.list[0].bal;
+    before = after;
+    if (P.k < from) continue;
+    let moved = 0;
+    for (const x of C.list) moved += x.dir === 'in' ? x.amount : -x.amount;
+    const fromBal = prev;
+    let r = Math.round(after - fromBal - moved);
+    if (!r) continue;
+    const t0 = new Date(smsTs({ date: P.k.slice(0, 10), time: P.k.slice(11) }).getTime() + 59e3), t1 = new Date(smsTs({ date: C.k.slice(0, 10), time: C.k.slice(11) }).getTime() + 59e3);
+    const id = 'nosms-' + C.list[0].id;
+    // Made once only: one deleted by hand (it was recorded another way) never comes back.
+    if (seen[id] || S.tx.some(t => t.id === id)) continue;
+    // Records without an SMS already in this stretch (fees ride one second after their payment).
+    const known = S.tx.filter(t => !t.sms && t.id !== id && !String(t.id).startsWith('nosms-') && new Date(t.ts) > t0 && new Date(t.ts) <= t1)
+      .reduce((a, t) => a + (t.dir === 'in' ? t.amount : -t.amount), 0);
+    r = Math.round(r - known);
+    if (Math.abs(r) < 1) continue;
+    // Exactly the card-to-card fee of a payment in this step: that payment was card-to-card.
+    const pay = C.list.map(x => S.tx.find(t => t.sms === x.id)).find(t => t && t.dir === 'out' && !t.c2c && c2cFee(t.amount) === -r);
+    if (pay) { add.push({ ...pay, c2c: true }); continue; }
+    // Typed by hand at another hour (same amount, same direction, within a day and a half): already there.
+    if (S.tx.some(t => !t.sms && !String(t.id).startsWith('nosms-') && t.amount === Math.abs(r) && (t.dir === 'in') === (r > 0) && Math.abs(new Date(t.ts) - t1) < 36 * 36e5)) continue;
+    const ts = new Date(t1.getTime() - 60e3), dir = r > 0 ? 'in' : 'out';
+    // The same amount came without an SMS before and was named (an automatic bill): offer that name, still for a tap.
+    const twin = S.tx.filter(t => !t.sms && t.status === 'ok' && t.dir === dir && t.amount === Math.abs(r) && t.desc && !t.feeOf).sort((a, b) => b.ts.localeCompare(a.ts))[0];
+    add.push({ id, ts: ts.toISOString(), dir, amount: Math.abs(r), desc: twin ? twin.desc : r > 0 ? 'واریز بی‌پیامک' : 'برداشت بی‌پیامک',
+      type: twin ? twin.type : r > 0 ? null : 'expense', cat: twin ? twin.cat : null, ctx: 'personal', cp: '', src: 'chain', status: 'pending', nosms: { from: P.k, to: C.k }, created: now });
+  }
+  if (add.length) {
+    for (const t of add) if (t.nosms) seen[t.id] = 1;
+    await putTx(add);
+    S.settings.chainSeen = seen; await saveSettings();
   }
 }
 
@@ -1712,7 +1788,7 @@ function itemHtml(t, withDay = false) {
   const time = (withDay ? dayLabel(d).replace(/^(امروز|دیروز)، /, '$1 ') + '، ' : '') + faDigits(String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'));
   return `<button class="cell tx ${t.id === S.lastId ? 'new' : ''}" data-act="edit" data-id="${t.id}">
     <i class="dot" style="background:${dotColor(t)}"></i>
-    <span class="tx-main"><span class="t1">${esc(t.desc)}</span><span class="t2">${t.status === 'pending' ? '<b class="warn">نیاز به بررسی</b>' : esc(subtitle(t))}، ${time}${t.where ? `، ${esc(t.where)}` : ''}${t.smsAuto && t.status !== 'pending' ? '، حدس از پیامک' : ''}${roundNote(t)}</span></span>
+    <span class="tx-main"><span class="t1">${esc(t.desc)}</span><span class="t2">${t.status === 'pending' ? `<b class="warn">نیاز به بررسی</b>${t.nosms ? `، بانک بین ${faDigits(t.nosms.from.slice(11))} و ${faDigits(t.nosms.to.slice(11))} جابه‌جا کرد، پیامکش نیامد` : ''}` : esc(subtitle(t))}، ${time}${t.where ? `، ${esc(t.where)}` : ''}${t.smsAuto && t.status !== 'pending' ? '، حدس از پیامک' : ''}${roundNote(t)}</span></span>
     ${amountHtml(t)}</button>`;
 }
 

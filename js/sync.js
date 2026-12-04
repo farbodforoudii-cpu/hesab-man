@@ -320,6 +320,16 @@ export const sync = {
     clearTimeout(timer); timer = setTimeout(() => sync.run(), 800);
   },
 
+  // Gordan's money for a month (YYYY-MM, the month of the students) arrived here: «زندگی من» marks that month
+  // paid with this amount, unless the amount was already written there by hand.
+  async gordanPaid(month, amount, txId) {
+    const now = new Date().toISOString(), id = `gpay_${month}`;
+    const r = { id, kind: 'gordanpaid', month, amount, txId, at: now, createdAt: now, updatedAt: now };
+    life.out = life.out.filter(x => x.id !== id).concat(r);
+    await saveLife();
+    clearTimeout(timer); timer = setTimeout(() => sync.run(), 800);
+  },
+
   async run({ first = false } = {}) {
     if (!state.key || state.busy) return;
     if (!navigator.onLine) { set({ status: 'offline' }); return; }
