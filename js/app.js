@@ -780,8 +780,15 @@ async function chainGaps() {
     r = Math.round(r - known);
     if (Math.abs(r) < 1) continue;
     // Exactly the card-to-card fee of a payment in this step: that payment was card-to-card.
-    const pay = C.list.map(x => S.tx.find(t => t.sms === x.id)).find(t => t && t.dir === 'out' && !t.c2c && c2cFee(t.amount) === -r);
+    const pays = C.list.map(x => S.tx.find(t => t.sms === x.id)).filter(t => t && t.dir === 'out' && !t.c2c);
+    const pay = pays.find(t => c2cFee(t.amount) === -r);
     if (pay) { add.push({ ...pay, c2c: true }); continue; }
+    // A card-to-card fee and a move with no SMS in the same stretch (e.g. a deposit came, then a card-to-card):
+    // the leftover is round only once the fee is taken out. Bank fees end in 50 or 00; deposits and bills
+    // that come without an SMS are whole thousands far more often, so the fee is split off only when that makes
+    // the rest a whole thousand and it was not one before.
+    const pay2 = r % 1000 ? pays.find(t => (r + c2cFee(t.amount)) % 1000 === 0) : null;
+    if (pay2) { add.push({ ...pay2, c2c: true }); r += c2cFee(pay2.amount); }
     // Typed by hand at another hour (same amount, same direction, within a day and a half): already there.
     if (S.tx.some(t => !t.sms && !String(t.id).startsWith('nosms-') && t.amount === Math.abs(r) && (t.dir === 'in') === (r > 0) && Math.abs(new Date(t.ts) - t1) < 36 * 36e5)) continue;
     const ts = new Date(t1.getTime() - 60e3), dir = r > 0 ? 'in' : 'out';
