@@ -99,6 +99,7 @@ async function boot() {
   await fixBuys();
   await fixBlu0909();
   await fixBlu0913();
+  await fixParts0918();
   await absorbSms();
   await reportGordan();
   await syncParts();
@@ -588,6 +589,26 @@ async function fixBlu0913() {
   await saveSettings();
 }
 
+// One-off (1405/09/18): the 17,000,000 that came with no SMS on 18 Azar was a client's part payment for the
+// current package; the 8,000,000 card-to-card of the same evening went to the caster, part of a jewelry invoice
+// (bought to sell, not living costs); the other 8,000,000 goes out on Saturday and is named when its SMS comes.
+async function fixParts0918() {
+  if (S.settings.fixParts0918) return;
+  const dep = S.tx.find(t => t.id === 'nosms-b40bb5c72b62510f7acb'), pay = S.tx.find(t => t.id === 'sms-b40bb5c72b62510f7acb');
+  if (!dep || !pay) return;
+  const put = [];
+  // The client's name comes from «زندگی من» (never written here).
+  const SID = 'mw64njv22xidky', st = sync.lifeStatus() || {};
+  const nm = [...(st.pk || []), ...(st.byGroup || [])].find(x => x.s === SID || x.g === 'impg3')?.name || 'دریافت مراجع';
+  if (dep.amount === 17e6) put.push({ ...dep, desc: nm, cp: nm, type: 'income_work', ctx: 'coaching', cat: null, status: 'ok', part: SID });
+  if (pay.amount === 8e6) put.push({ ...pay, desc: 'ریخته‌گر، بخشی از فاکتور', cp: 'ریخته‌گر', type: 'inventory', ctx: 'jewelry', cat: null, status: 'ok', smsAuto: false });
+  if (put.length) await putTx(put);
+  S.settings.expect = [...(S.settings.expect || []).filter(x => !(x.amount === 8e6 && x.ctx === 'jewelry')),
+    { dir: 'out', amount: 8e6, desc: 'ریخته‌گر، بقیهٔ فاکتور', type: 'inventory', ctx: 'jewelry', until: '2026-12-21T00:00:00.000Z' }];
+  S.settings.fixParts0918 = true;
+  await saveSettings();
+}
+
 // 5 Azar: Blu cash loan of 55,000,000 (interest waived), 2,275,000 of fees and tax stamp taken at once;
 // one repayment of 55,000,000 due 5 Dey. The 2,500,000 tip of 4 Azar was card-to-card (Blu's SMS balance).
 async function fixBluLoan() {
@@ -652,7 +673,7 @@ const smsTwin = (dir, amount, ts) => S.tx.filter(t => t.smsAuto && t.dir === dir
 const expected = (s, ts) => (S.settings.expect || []).find(x => x.dir === s.dir && Math.abs(x.amount - s.amount) < 1 && (!x.until || ts.toISOString() <= x.until));
 function smsGuess(s, ts) {
   const x = expected(s, ts);
-  if (x) return { dir: x.dir, desc: x.desc, type: x.type, cat: x.cat || null, ctx: 'personal', cp: '', status: 'ok' };
+  if (x) return { dir: x.dir, desc: x.desc, type: x.type, cat: x.cat || null, ctx: x.ctx || 'personal', cp: '', status: 'ok' };
   // A deposit the size of a package «زندگی من» is waiting on: name it after that package. The package itself is
   // answered only by the «رسید» tap, which then finds this record and links it instead of counting it twice.
   if (s.dir === 'in') {
@@ -1176,13 +1197,14 @@ function viewEntry() {
 
 // ----- A deposit for a client's package in «زندگی من» (paid whole or in parts) -----
 // The packages still owed (life_status.pk: per client, value and what came in parts so far) are matched by
-// name: «شیرین» finds «شیرین جون و فراز». One match is picked at once (a tap drops it); several are offered.
+// name: «سارا» finds «سارا و دوستان». One match is picked at once (a tap drops it); several are offered.
 const PK_SKIP = new Set(['و', 'از', 'به', 'برای', 'جلسه', 'جلسه‌های', 'جلسات', 'دوره', 'دورهٔ', 'واریز', 'پول', 'خانواده', 'آقای', 'خانم']);
 const pkAll = () => (sync.lifeStatus()?.pk || []).filter(x => x.total - x.got >= 1000);
 function pkMatch(text) {
   const words = norm(text).split(/\s+/).filter(w => w.length >= 2 && !PK_SKIP.has(w));
   if (!words.length) return [];
-  return pkAll().filter(x => { const nw = norm(x.name).split(/\s+/).filter(w => !PK_SKIP.has(w)); return words.some(w => nw.some(n => n === w || (w.length >= 3 && n.startsWith(w)))); })
+  // The group's name and each member's name: a member's first name finds the group they train in.
+  return pkAll().filter(x => { const nw = norm([x.name, ...(x.members || [])].join(' ')).split(/\s+/).filter(w => !PK_SKIP.has(w)); return words.some(w => nw.some(n => n === w || (w.length >= 3 && n.startsWith(w)))); })
     .sort((a, b) => a.start.localeCompare(b.start));
 }
 // The package picked: 'none' after a tap that dropped it, else the tap's choice, else the only match.
@@ -1200,7 +1222,7 @@ function pkBoxHtml(text, pick, amount, act) {
   if (!L.length) return '';
   return `<div class="pk-box">${L.map(x => { const on = x.s === sel, after = Math.min(x.total, x.got + (amount || 0));
     return `<button class="pk-row${on ? ' on' : ''}" ${act}="${esc(x.s)}"><i class="pk-tick">${on ? '✓' : ''}</i><span class="grow"><b>${esc(x.name)}</b>
-      <small>دورهٔ ${faDigits(x.size)} جلسه از ${esc(jDay(x.start))}: ${x.got ? `${fmtShort(x.got)} از ${fmtShort(x.total)} رسیده` : `${fmtShort(x.total)}، هنوز چیزی نرسیده`}${on && amount ? `؛ با این واریز ${fmtShort(after)} از ${fmtShort(x.total)}${x.got + amount > x.total + 999 ? `، ${fmtShort(x.got + amount - x.total)} بیشتر از دوره` : ''}` : ''}</small></span></button>`; }).join('')}
+      <small>${x.next ? `دورهٔ بعد، ${faDigits(x.size)} جلسه از ${esc(jDay(x.start))} (پیش‌پرداخت؛ دوره در «زندگی من» خودش ساخته می‌شود): ${fmtShort(x.total)}` : `دورهٔ ${faDigits(x.size)} جلسه از ${esc(jDay(x.start))}: ${x.got ? `${fmtShort(x.got)} از ${fmtShort(x.total)} رسیده` : `${fmtShort(x.total)}، هنوز چیزی نرسیده`}`}${on && amount ? `؛ با این واریز ${fmtShort(after)} از ${fmtShort(x.total)}${x.got + amount > x.total + 999 ? `، ${fmtShort(x.got + amount - x.total)} بیشتر از دوره` : ''}` : ''}</small></span></button>`; }).join('')}
     <p class="pk-foot">${sel ? 'این واریز در «زندگی من» روی همین دوره می‌نشیند. دوره وقتی پرداخت‌شده می‌شود که جمع واریزها به مبلغش برسد.' : 'برای وصل کردن به دورهٔ مراجع، بزن.'}</p></div>`;
 }
 // Keeps «زندگی من» told about every linked deposit: sent once per amount, taken back (0) when the record is
@@ -1222,7 +1244,7 @@ async function syncParts() {
 // Fields a deposit gets when it is linked to a package.
 const pkFields = (sel, typed = '') => { const x = pkAll().find(p => p.s === sel) || (sync.lifeStatus()?.pk || []).find(p => p.s === sel);
   if (!x) return {};
-  // «شیرین» becomes «شیرین جون و فراز»; anything longer the user wrote stays as written.
+  // «سارا» becomes «سارا و دوستان»; anything longer the user wrote stays as written.
   const short = !typed.trim() || norm(x.name).includes(norm(typed).trim());
   return { part: sel, type: 'income_work', ctx: 'coaching', cp: x.name, cat: null, ...(short ? { desc: x.name } : {}) }; };
 
