@@ -330,6 +330,15 @@ export const sync = {
     clearTimeout(timer); timer = setTimeout(() => sync.run(), 800);
   },
 
+  // A deposit linked here to a package in «زندگی من» (one part of its payment); amount 0 takes it back.
+  async partPay(txId, seriesId, amount) {
+    const now = new Date().toISOString(), id = `part_${txId}`;
+    const r = { id, kind: 'partpay', txId, seriesId, amount, at: now, createdAt: now, updatedAt: now };
+    life.out = life.out.filter(x => x.id !== id).concat(r);
+    await saveLife();
+    clearTimeout(timer); timer = setTimeout(() => sync.run(), 800);
+  },
+
   async run({ first = false } = {}) {
     if (!state.key || state.busy) return;
     if (!navigator.onLine) { set({ status: 'offline' }); return; }

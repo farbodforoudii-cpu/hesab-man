@@ -101,6 +101,7 @@ async function boot() {
   await fixBlu0913();
   await absorbSms();
   await reportGordan();
+  await syncParts();
   if (!S.settings.obligations) { S.settings.obligations = [{ label: 'صندوق مریم', amount: 4e6, until: '1405-11' }]; await saveSettings(); }
   // What «زندگی من» sent earlier (bills, monthly hours) is on this device already; show it before the next pull.
   if (sync.state.key) render();
@@ -899,6 +900,7 @@ async function putTx(list) {
   await db.putManyTx([...list, ...put]);
   for (const id of drop) await db.deleteTx(id);
   refresh();
+  if (list.some(t => t.part) || Object.keys(S.settings.partsSent || {}).length) syncParts();
 }
 
 async function delTx(id) {
@@ -906,6 +908,7 @@ async function delTx(id) {
   S.tx = S.tx.filter(t => !gone.includes(t.id));
   for (const x of gone) await db.deleteTx(x);
   refresh();
+  syncParts();
 }
 
 // Blu «رند»: every card purchase is rounded up to the next step and the difference goes to the Box.
@@ -1151,6 +1154,7 @@ function viewEntry() {
       <h2 class="ask">برای چی؟</h2>
       <div class="what-box ${S.what ? 'has' : ''}"><span class="rot" aria-hidden="true"><span id="rot-word">سوپرمارکت</span></span><input id="what" class="what-input" aria-label="برای چی؟" autocomplete="off" enterkeyhint="done" value="${esc(S.what)}"></div>
       <div id="what-guess">${guessHtml()}</div>
+      <div id="what-pk">${pkBoxHtml(S.what, S.pkPick, Number(S.amount || 0), 'data-act="pk"')}</div>
       <div id="what-chips">${whatChips()}</div>
       <button class="btn-big what-save" data-act="save-what">ثبت</button>
       <div id="what-ac"></div>
@@ -1169,6 +1173,58 @@ function viewEntry() {
     </div>
   </div>`;
 }
+
+// ----- A deposit for a client's package in «زندگی من» (paid whole or in parts) -----
+// The packages still owed (life_status.pk: per client, value and what came in parts so far) are matched by
+// name: «شیرین» finds «شیرین جون و فراز». One match is picked at once (a tap drops it); several are offered.
+const PK_SKIP = new Set(['و', 'از', 'به', 'برای', 'جلسه', 'جلسه‌های', 'جلسات', 'دوره', 'دورهٔ', 'واریز', 'پول', 'خانواده', 'آقای', 'خانم']);
+const pkAll = () => (sync.lifeStatus()?.pk || []).filter(x => x.total - x.got >= 1000);
+function pkMatch(text) {
+  const words = norm(text).split(/\s+/).filter(w => w.length >= 2 && !PK_SKIP.has(w));
+  if (!words.length) return [];
+  return pkAll().filter(x => { const nw = norm(x.name).split(/\s+/).filter(w => !PK_SKIP.has(w)); return words.some(w => nw.some(n => n === w || (w.length >= 3 && n.startsWith(w)))); })
+    .sort((a, b) => a.start.localeCompare(b.start));
+}
+// The package picked: 'none' after a tap that dropped it, else the tap's choice, else the only match.
+function pkPicked(pick, text) {
+  const M = pkMatch(text);
+  if (pick === 'none') return null;
+  if (pick && M.some(x => x.s === pick)) return pick;
+  if (pick && pkAll().some(x => x.s === pick)) return pick;
+  return M.length === 1 ? M[0].s : null;
+}
+function pkBoxHtml(text, pick, amount, act) {
+  const M = pkMatch(text), sel = pkPicked(pick, text);
+  const cur = sel && !M.some(x => x.s === sel) ? pkAll().filter(x => x.s === sel) : [];
+  const L = [...M, ...cur];
+  if (!L.length) return '';
+  return `<div class="pk-box">${L.map(x => { const on = x.s === sel, after = Math.min(x.total, x.got + (amount || 0));
+    return `<button class="pk-row${on ? ' on' : ''}" ${act}="${esc(x.s)}"><i class="pk-tick">${on ? '✓' : ''}</i><span class="grow"><b>${esc(x.name)}</b>
+      <small>دورهٔ ${faDigits(x.size)} جلسه از ${esc(jDay(x.start))}: ${x.got ? `${fmtShort(x.got)} از ${fmtShort(x.total)} رسیده` : `${fmtShort(x.total)}، هنوز چیزی نرسیده`}${on && amount ? `؛ با این واریز ${fmtShort(after)} از ${fmtShort(x.total)}${x.got + amount > x.total + 999 ? `، ${fmtShort(x.got + amount - x.total)} بیشتر از دوره` : ''}` : ''}</small></span></button>`; }).join('')}
+    <p class="pk-foot">${sel ? 'این واریز در «زندگی من» روی همین دوره می‌نشیند. دوره وقتی پرداخت‌شده می‌شود که جمع واریزها به مبلغش برسد.' : 'برای وصل کردن به دورهٔ مراجع، بزن.'}</p></div>`;
+}
+// Keeps «زندگی من» told about every linked deposit: sent once per amount, taken back (0) when the record is
+// deleted, unlinked or moved to another package.
+async function syncParts() {
+  if (!sync.state.key) return;
+  const sent = { ...(S.settings.partsSent || {}) }, now = {};
+  for (const t of S.tx) if (t.part && t.dir === 'in' && t.status !== 'void') now[t.id] = { s: t.part, a: t.amount };
+  let changed = false;
+  for (const [id, x] of Object.entries(now)) {
+    const o = sent[id];
+    if (o && o.s === x.s && o.a === x.a) continue;
+    if (o && o.s !== x.s) await sync.partPay(id + '_' + o.s, o.s, 0);
+    await sync.partPay(id, x.s, x.a); sent[id] = x; changed = true;
+  }
+  for (const [id, o] of Object.entries(sent)) if (!now[id]) { await sync.partPay(id, o.s, 0); delete sent[id]; changed = true; }
+  if (changed) { S.settings.partsSent = sent; await saveSettings(); }
+}
+// Fields a deposit gets when it is linked to a package.
+const pkFields = (sel, typed = '') => { const x = pkAll().find(p => p.s === sel) || (sync.lifeStatus()?.pk || []).find(p => p.s === sel);
+  if (!x) return {};
+  // «شیرین» becomes «شیرین جون و فراز»; anything longer the user wrote stays as written.
+  const short = !typed.trim() || norm(x.name).includes(norm(typed).trim());
+  return { part: sel, type: 'income_work', ctx: 'coaching', cp: x.name, cat: null, ...(short ? { desc: x.name } : {}) }; };
 
 // Work out what a short description means: his own records first (exact, then the same text with a typo),
 // then the words he has used before, then the built-in keyword list.
@@ -1204,6 +1260,7 @@ function guess(text, dirHint) {
 function guessHtml() {
   const g = guess(S.what, S.dir);
   if (!S.what.trim()) return '<p class="hint-line">بنویس و «ثبت» را بزن. اپ خودش دسته را پیدا می‌کند.</p>';
+  if ((g.dir === 'in' || S.dir === 'in') && pkPicked(S.pkPick, S.what)) return `<div class="guess"><i class="dot" style="background:#34c759"></i><span>دریافت، درآمد مراجع</span></div>`;
   const what = g.type === 'expense' ? (g.cat ? CATEGORIES[g.cat].label : 'بعداً دسته‌بندی می‌شود') : g.type ? TYPES[g.type].label : 'بعداً بررسی می‌شود';
   return `<div class="guess ${g.sure ? '' : 'unsure'}"><i class="dot" style="background:${g.type === 'expense' && g.cat ? CATEGORIES[g.cat].color : g.dir === 'in' ? '#34c759' : '#c7c7cc'}"></i>
     <span>${g.dir === 'in' ? 'دریافت' : 'پرداخت'}، ${esc(what)}</span>
@@ -1283,7 +1340,9 @@ function bindWhat() {
   input.addEventListener('input', () => {
     S.what = input.value;
     input.parentElement.classList.toggle('has', !!S.what);
+    S.pkPick = null;
     document.getElementById('what-guess').innerHTML = guessHtml();
+    document.getElementById('what-pk').innerHTML = pkBoxHtml(S.what, null, Number(S.amount || 0), 'data-act="pk"');
     document.getElementById('what-dir').textContent = guess(S.what, S.dir).dir === 'in' ? 'دریافت' : 'پرداخت';
     document.getElementById('what-chips').innerHTML = whatChips();
     const ac = S.what.trim() ? complete(S.tpl, S.what, S.dir).concat(complete(S.tpl, S.what, S.dir === 'out' ? 'in' : 'out')).slice(0, 4) : [];
@@ -1302,10 +1361,14 @@ async function saveWhat(m) {
   const { ts, set } = whatTime(), c2c = curC2c(g);
   if (g.dir === 'in' && g.ctx === 'seenzhin') { S.step = 'amount'; S.what = ''; return seenzhinChoice(amount, ts); }
   const desc = g.desc || (g.type === 'expense' && g.cat ? CATEGORIES[g.cat].label : 'بدون توضیح');
+  const pkSel = !m && (g.dir === 'in' || S.dir === 'in') ? pkPicked(S.pkPick, S.what) : null;
+  if (pkSel) g.dir = 'in';
   const tx = {
     id: newId(), ts: ts.toISOString(), dir: g.dir, amount, desc, cp: g.cp || '', type: g.type,
     cat: g.type === 'expense' ? g.cat : null, ctx: g.ctx || 'personal', src: 'manual', created: new Date().toISOString(),
+    ...(pkSel ? pkFields(pkSel, S.what) : {}),
   };
+  S.pkPick = null;
   tx.status = !tx.type || (tx.type === 'expense' && !tx.cat) ? 'pending' : 'ok';
   if (set) tx.timeSet = true;
   if (c2c) tx.c2c = true;
@@ -1371,7 +1434,7 @@ function openTxSheet(init) {
     date: `${j.jy}/${String(j.jm).padStart(2, '0')}/${String(j.jd).padStart(2, '0')}`,
     time: `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`,
     touched: !!init.id, bank: init.bank || null, more: false, period: init.period || '',
-    c2c: !!init.c2c, c2cSet: !!init.id,
+    c2c: !!init.c2c, c2cSet: !!init.id, part: init.part || null, pkPick: init.part || null,
     buy: init.buy ? { ...init.buy } : { kind: buyKindOf(init) },
   };
   F.initTs = init.ts || null; F.initDate = F.date; F.initTime = F.time;
@@ -1392,6 +1455,7 @@ function txSheetHtml() {
       <div class="cell"><input class="bare" id="f-desc" value="${esc(F.desc)}" placeholder="توضیح" autocomplete="off"></div>
     </div>
     <div id="f-ac"></div>
+    <div id="f-pk">${F.dir === 'in' ? pkBoxHtml(F.desc, F.pkPick, F.amount, 'data-f="pk" data-v') : ''}</div>
     <div id="f-type">${typeSeg()}</div>
     <div id="f-catbox">${catGrid()}</div>
     <div id="f-c2c">${c2cCell()}</div>
@@ -1465,6 +1529,8 @@ function bindTxSheet(root) {
   const desc = root.querySelector('#f-desc');
   desc.addEventListener('input', () => {
     F.desc = desc.value;
+    if (F.pkPick !== 'none' && !(F.part && F.pkPick === F.part)) F.pkPick = null;
+    root.querySelector('#f-pk').innerHTML = F.dir === 'in' ? pkBoxHtml(F.desc, F.pkPick, F.amount, 'data-f="pk" data-v') : '';
     const ac = complete(S.tpl, F.desc, F.dir);
     root.querySelector('#f-ac').innerHTML = ac.length && !(ac.length === 1 && norm(ac[0].desc) === norm(F.desc))
       ? `<div class="group">${ac.map(m => `<button class="cell" data-f="ac" data-key="${esc(m.key)}"><span>${esc(m.desc)}</span><small>${esc(subtitle(m))}</small></button>`).join('')}</div>` : '';
@@ -1504,6 +1570,7 @@ function bindTxSheet(root) {
       redraw(root);
     }
     else if (f === 'save') await saveSheet();
+    else if (f === 'pk') { const cur = pkPicked(F.pkPick, F.desc); F.pkPick = cur === v ? 'none' : v; document.getElementById('f-pk').innerHTML = pkBoxHtml(F.desc, F.pkPick, F.amount, 'data-f="pk" data-v'); }
     else if (f === 'delete') {
       const orig = S.tx.find(t => t.id === F.id);
       closeSheet();
@@ -1537,6 +1604,8 @@ async function saveSheet() {
     type: F.type, cat: F.type === 'expense' ? F.cat : null, ctx: F.ctx,
   };
   if (F.dir === 'out' && F.c2c) tx.c2c = true; else delete tx.c2c;
+  const pkSel = F.dir === 'in' ? pkPicked(F.pkPick, F.desc) : null;
+  if (pkSel) Object.assign(tx, pkFields(pkSel, F.desc)); else delete tx.part;
   if (F.type === 'asset' && F.buy && F.buy.kind && (F.buy.qty || F.buy.rate)) { const q = F.buy.qty || F.amount / F.buy.rate; tx.buy = { kind: F.buy.kind, qty: q, rate: F.amount / q }; }
   else if (F.type === 'asset' && F.buy && F.buy.kind) tx.buy = { kind: F.buy.kind }; else delete tx.buy;
   delete tx.smsAuto;
@@ -1596,14 +1665,16 @@ function storyMore() {
 
 // ----- «زندگی من»: finished packages waiting to be received -----
 // One tap records the income (coaching) and tells «زندگی من» the package is paid. Nothing is recorded without a tap.
+// What a package still owes: its value less the parts already linked to it.
+const billRest = b => Math.max(0, b.total - (b.got || 0));
 function lifeInbox() {
   const L = sync.lifeInbox();
   if (!L.length) return '';
-  const open = L.filter(b => !b.paid), sum = open.reduce((s, b) => s + b.total, 0);
+  const open = L.filter(b => !b.paid), sum = open.reduce((s, b) => s + billRest(b), 0);
   return `<div class="section-title">از «زندگی من»</div>
     <div class="group life-inbox">${L.map(b => `<div class="cell li-row">
-      <span class="li-txt"><b>${esc(b.name)}</b><small>${b.paid ? 'در «زندگی من» پرداخت شده؛ این‌جا ثبت نشده' : `${esc(b.period)}، ${faDigits(b.count)} جلسه`}${b.missing ? `، ${faDigits(b.missing)} بدون قیمت` : ''}</small></span>
-      <span class="li-end"><b class="li-amt">${fmtShort(b.total)}</b><span class="row li-acts"><button class="li-more" data-act="bill-more" data-v="${esc(b.seriesId)}" aria-label="گزینه‌ها">•••</button><button class="li-pay" data-act="bill-pay" data-v="${esc(b.seriesId)}">${ICON.ok}<span>رسید</span></button></span></span></div>`).join('')}</div>
+      <span class="li-txt"><b>${esc(b.name)}</b><small>${b.paid ? 'در «زندگی من» پرداخت شده؛ این‌جا ثبت نشده' : `${esc(b.period)}، ${faDigits(b.count)} جلسه`}${b.missing ? `، ${faDigits(b.missing)} بدون قیمت` : ''}${b.got ? `، ${fmtShort(b.got)} از ${fmtShort(b.total)} رسیده` : ''}</small></span>
+      <span class="li-end"><b class="li-amt">${fmtShort(billRest(b))}</b><span class="row li-acts"><button class="li-more" data-act="bill-more" data-v="${esc(b.seriesId)}" aria-label="گزینه‌ها">•••</button><button class="li-pay" data-act="bill-pay" data-v="${esc(b.seriesId)}">${ICON.ok}<span>رسید</span></button></span></span></div>`).join('')}</div>
     ${open.length ? `<p class="foot">طلب باز ${fmtShort(sum)}، ${faDigits(open.length)} دوره.</p>` : ''}`;
 }
 
@@ -1698,7 +1769,7 @@ async function receiveBill(id) {
     return toast(`مبلغ ${b.period} در جدول Numbers همان ماه حساب شده است؛ دوباره ثبت نشد`);
   }
   // The same deposit typed in by hand already? Link to it instead of counting it twice.
-  const near = S.tx.filter(t => t.dir === 'in' && t.type === 'income_work' && !t.life && Math.abs(t.amount - b.total) < 1000 && new Date(t.ts) >= new Date(b.from));
+  const near = S.tx.filter(t => t.dir === 'in' && t.type === 'income_work' && !t.life && !t.part && Math.abs(t.amount - billRest(b)) < 1000 && new Date(t.ts) >= new Date(b.from));
   const same = near.find(t => namesMatch(t, b));
   // Same amount under another name: let the user choose instead of linking silently.
   if (!same && near.length) return billOptions(id);
@@ -1706,7 +1777,7 @@ async function receiveBill(id) {
     await putTx({ ...same, life: id }); await sync.answerBill(id, 'existing', same.id); render();
     return toast(`همان دریافت «${same.desc}» قبلاً ثبت شده بود؛ به آن وصل شد`);
   }
-  const tx = { id: newId(), ts: now.toISOString(), dir: 'in', amount: b.total, desc: billDesc(b), cp: b.name, type: 'income_work', cat: null,
+  const tx = { id: newId(), ts: now.toISOString(), dir: 'in', amount: billRest(b), desc: billDesc(b), cp: b.name, type: 'income_work', cat: null,
     ctx: 'coaching', src: 'life', life: id, created: now.toISOString(), status: 'ok' };
   // Money for sessions of an earlier month belongs to that month.
   const pk = monthKey(new Date(b.to));
@@ -1722,10 +1793,10 @@ function billOptions(id) {
   const b = sync.lifeBill(id);
   if (!b) return;
   const from = new Date(b.from);
-  const same = S.tx.filter(t => t.dir === 'in' && !t.life && Math.abs(t.amount - b.total) < 1000 && new Date(t.ts) >= from)
+  const same = S.tx.filter(t => t.dir === 'in' && !t.life && !t.part && Math.abs(t.amount - billRest(b)) < 1000 && new Date(t.ts) >= from)
     .sort((x, y) => (namesMatch(y, b) - namesMatch(x, b)) || y.ts.localeCompare(x.ts)).slice(0, 4);
   openSheet(`<div class="sheet-nav"><span></span><b>${esc(b.name)}</b><button class="link" data-close>بستن</button></div>
-    <p class="foot" style="margin:0 4px 12px">${esc(billDesc(b))}، ${iso(fmt(b.total))} تومان</p>
+    <p class="foot" style="margin:0 4px 12px">${esc(billDesc(b))}، ${iso(fmt(billRest(b)))} تومان${b.got ? ` (از ${iso(fmt(b.total))}؛ بقیه رسیده)` : ''}</p>
     ${same.length ? `<div class="section-title" style="margin-top:0">همین دریافت قبلاً ثبت شده؟</div><div class="group">${same.map(t =>
       `<button class="cell" data-act="link" data-v="${esc(t.id)}"><span>${esc(t.desc)}<small> ، ${esc(dayLabel(new Date(t.ts)))}${namesMatch(t, b) ? '' : '، نام دیگری دارد'}</small></span><b>${iso(fmt(t.amount))}</b></button>`).join('')}</div>` : ''}
     <div class="group" style="margin-top:14px">
@@ -3681,6 +3752,7 @@ document.addEventListener('click', async e => {
     else if (a === 'c2c') { S.c2c = !curC2c(guess(S.what, S.dir)); document.getElementById('what-chips').innerHTML = whatChips(); }
     else if (a === 'mix-pick') await settleMix(b.dataset.v, b.dataset.c);
     else if (a === 'mix-keep') await settleMix(b.dataset.v, null);
+    else if (a === 'pk') { const v = b.dataset.v, cur = pkPicked(S.pkPick, S.what); S.pkPick = cur === v ? 'none' : v; document.getElementById('what-pk').innerHTML = pkBoxHtml(S.what, S.pkPick, Number(S.amount || 0), 'data-act="pk"'); document.getElementById('what-guess').innerHTML = guessHtml(); }
     else if (a === 'pick-what') { const m = S.tpl.find(t => t.key === b.dataset.key); if (m) await saveWhat(m); }
     else if (a === 'day') { S.dayBack = (S.dayBack + 1) % 7; render(); }
     else if (a === 'use') await useTemplate(b.dataset.key, Number(S.amount), entryDate());
