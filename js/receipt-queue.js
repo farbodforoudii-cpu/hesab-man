@@ -1,5 +1,5 @@
 // Keep a request until the server confirms it. Network or RPC errors leave it retryable.
-export function createReceiptQueue({ load, save, send }) {
+export function createReceiptQueue({ load, save, send, permanent = () => false }) {
   let serial = Promise.resolve();
   function exclusive(task) {
     const next = serial.then(task);
@@ -17,11 +17,18 @@ export function createReceiptQueue({ load, save, send }) {
       }
       await save([...rows, request]);
     }),
+    reviewCount: () => exclusive(async () => (await load()).filter(row => row.review).length),
+    clearReview: () => exclusive(async () => save((await load()).filter(row => !row.review))),
     flush: () => exclusive(async () => {
       let rows = await load();
-      while (rows.length) {
-        await send(rows[0]);
-        rows = rows.slice(1);
+      for (const row of rows.filter(item => !item.review)) {
+        try {
+          await send(row);
+          rows = rows.filter(item => item !== row);
+        } catch (error) {
+          if (!permanent(error)) throw error;
+          rows = rows.map(item => item === row ? { ...item, review: true } : item);
+        }
         await save(rows);
       }
     }),

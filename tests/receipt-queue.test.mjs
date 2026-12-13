@@ -27,3 +27,24 @@ test('offline queue survives reload and lost acknowledgement without a second ef
   assert.equal(committed.size,1);
   assert.equal(saved.length,0);
 });
+
+test('confirmed conflicts are kept for review while independent receipts continue', async () => {
+  let saved=[];
+  const seen=[];
+  const queue=createReceiptQueue({
+    load:async()=>structuredClone(saved),save:async rows=>{saved=structuredClone(rows)},
+    permanent:e=>e.code==='23514',
+    send:async row=>{
+      if(row.series==='conflict')throw Object.assign(Error('stale'),{code:'23514'});
+      seen.push(row.series);
+    },
+  });
+  await queue.add({series:'conflict'});
+  await queue.add({series:'other'});
+  await queue.flush();
+  assert.deepEqual(seen,['other']);
+  assert.equal(await queue.reviewCount(),1);
+  assert.equal(await queue.pending(),1);
+  await queue.clearReview();
+  assert.equal(await queue.pending(),0);
+});

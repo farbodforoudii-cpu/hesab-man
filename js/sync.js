@@ -9,12 +9,13 @@ const APP = 'hesab';
 const KV_KEYS = ['settings', 'rules', 'history'];
 const recId = (kind, id) => `h:${kind}:${id}`;
 
-const state = { key: null, status: 'off', error: '', lastSync: null, cursor: null, busy: false };
+const state = { key: null, status: 'off', error: '', lastSync: null, cursor: null, busy: false, receiptReview: 0 };
 // at: record → updatedAt of the local copy; dirty: records waiting to be sent; gone: deleted locally.
 let meta = { at: {}, dirty: {}, gone: {} };
 const receipts = createReceiptQueue({
   load: async () => (await db.get('receiptQueue')) || [],
   save: rows => raw.set('receiptQueue', rows),
+  permanent: error => error.code === '23514' || error.code === '23505',
   send: async row => {
     if (row.space !== state.key) throw Error('Receipt belongs to a different sync space');
     const data = row.undo
@@ -50,7 +51,7 @@ async function rpc(fn, args) {
   const text = await res.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = { message: text }; }
-  if (!res.ok) throw Object.assign(new Error((data && (data.message || data.error)) || res.statusText), { status: res.status });
+  if (!res.ok) throw Object.assign(new Error((data && (data.message || data.error)) || res.statusText), { status: res.status, code: data?.code });
   return data;
 }
 
@@ -213,7 +214,7 @@ export const sync = {
     coach = { ...coach, ...((await db.get('coachMirror')) || {}) };
     sms = (await db.get('smsBox')) || {};
     changes.onWrite = state.key ? track : null;
-    set({ status: state.key ? 'idle' : 'off' });
+    set({ status: state.key ? 'idle' : 'off', receiptReview: await receipts.reviewCount() });
     addEventListener('online', () => sync.run());
     document.addEventListener('visibilitychange', () => { if (!document.hidden) sync.run(); });
   },
@@ -259,6 +260,11 @@ export const sync = {
     await saveCoach();
     await raw.set('syncCursor', null);
     set({ status: 'off', error: '', cursor: null });
+  },
+
+  async clearReceiptReview() {
+    await receipts.clearReview();
+    set({ receiptReview: 0 });
   },
 
   async receipt(series, existing = null, undo = false, amount = null) {
@@ -372,6 +378,7 @@ export const sync = {
       if (first) await seed();
       await push();
       await receipts.flush();
+      set({ receiptReview: await receipts.reviewCount() });
       changed = (await pull()) || changed;
       await pushLife();
       changed = (await pullLife()) || changed;

@@ -3530,6 +3530,7 @@ function syncSection() {
       <div class="cell"><span>وضعیت</span><span class="sec ${s.status === 'error' ? 'red' : ''}">${status}</span></div>
       <button class="cell" data-act="sync-copy"><span class="tint">کپی کد برای دستگاه دیگر</span><span class="sec" dir="ltr">${esc(s.key.slice(0, 5))}-•••••</span></button>
       <button class="cell" data-act="sync-now"><span class="tint">همگام‌سازی اکنون</span>${pending ? `<span class="sec">${faDigits(pending)} مورد در انتظار</span>` : ''}</button>
+      ${s.receiptReview ? `<button class="cell" data-act="receipt-review-clear"><span>پاک کردن درخواست‌های ردشده</span><span class="sec">${faDigits(s.receiptReview)}</span></button>` : ''}
       <button class="cell" data-act="sync-out"><span class="tint">خاموش کردن روی این دستگاه</span></button>
     </div>
     <p class="foot">${err}کد را مثل رمز نگه دار.</p>`;
@@ -3845,6 +3846,12 @@ document.addEventListener('click', async e => {
       catch (err) { sync.state.error = err.message; } finally { b.disabled = false; render(); }
     }
     else if (a === 'sync-copy') { await copyText(sync.state.key); toast('کد کپی شد'); }
+    else if (a === 'receipt-review-clear') {
+      if (confirm('پس از بررسی مانده و واریزی‌ها، فقط درخواست‌های ردشده از صف این دستگاه پاک شوند؟')) {
+        await sync.clearReceiptReview();
+        render();
+      }
+    }
     else if (a === 'sync-now') { await sync.run(); render(); }
     else if (a === 'refresh') refreshAll(b);
     else if (a === 'sms-key') await newDropKey();
