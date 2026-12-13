@@ -1592,6 +1592,13 @@ function bindTxSheet(root) {
     else if (f === 'pk') { const cur = pkPicked(F.pkPick, F.desc); F.pkPick = cur === v ? 'none' : v; document.getElementById('f-pk').innerHTML = pkBoxHtml(F.desc, F.pkPick, F.amount, 'data-f="pk" data-v'); }
     else if (f === 'delete') {
       const orig = S.tx.find(t => t.id === F.id);
+      if (orig?.life) {
+        if (!confirm('تسویهٔ این دوره بازگردانده شود؟')) return;
+        await sync.receipt(orig.life, orig.id, true);
+        closeSheet();
+        toast('درخواست بازگردانی در صف همگام‌سازی است');
+        return;
+      }
       closeSheet();
       await delTx(F.id);
       render();
@@ -1791,22 +1798,11 @@ async function receiveBill(id) {
     await sync.answerBill(id, 'existing'); render();
     return toast(`مبلغ ${b.period} در جدول Numbers همان ماه حساب شده است؛ دوباره ثبت نشد`);
   }
-  // The same deposit typed in by hand already? Link to it instead of counting it twice.
   if (plan.action === 'review') { render(); return billOptions(id); }
-  const same = plan.tx;
-  if (same) {
-    await putTx({ ...same, life: id }); await sync.answerBill(id, 'existing', same.id); render();
-    return toast(`همان دریافت «${same.desc}» قبلاً ثبت شده بود؛ به آن وصل شد`);
-  }
-  const tx = { id: plan.id, ts: now.toISOString(), dir: 'in', amount: billRest(b), desc: billDesc(b), cp: b.name, type: 'income_work', cat: null,
-    ctx: 'coaching', src: 'life', life: id, created: now.toISOString(), status: 'ok' };
-  // Money for sessions of an earlier month belongs to that month.
-  const pk = monthKey(new Date(b.to));
-  if (pk < monthKey(now)) tx.period = pk;
-  await putTx(tx);
-  await sync.answerBill(id, 'tx', tx.id);
+  await sync.receipt(id, plan.tx?.id ?? null, false, billRest(b));
   render();
-  toast(`ثبت شد، ${tx.desc}`, async () => { await delTx(tx.id); await sync.answerBill(id, 'undo'); render(); });
+  toast('درخواست ثبت شد. نتیجه پس از همگام‌سازی نمایش داده می‌شود.');
+
 }
 
 // Other answers: link a receipt already recorded here, mark it received elsewhere, or set it aside.
@@ -1826,7 +1822,7 @@ function billOptions(id) {
       if (!payable(current) || S.tx.some(x => x.life === id)) return;
       const t = candidates(S.tx, current).find(x => x.id === v);
       if (!t) return;
-      await putTx({ ...t, life: id, type: 'income_work', status: 'ok', ctx: 'coaching', smsAuto: false }); await sync.answerBill(id, 'existing', v); closeSheet(); render(); toast('به همان دریافت وصل شد'); },
+      await sync.receipt(id, t.id, false, billRest(current)); closeSheet(); render(); toast('درخواست پیوند در صف همگام‌سازی است'); },
     elsewhere: async () => { await sync.answerBill(id, 'existing'); closeSheet(); render(); toast('در «زندگی من» پرداخت‌شده ثبت می‌شود'); },
     skip: async () => { await sync.answerBill(id, 'skip'); closeSheet(); render(); toast('کنار گذاشته شد'); },
   });

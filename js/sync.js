@@ -2,6 +2,7 @@
 // Every transaction and the settings/rules/history values travel as whole JSON records;
 // the copy with the newest updatedAt wins on both sides. Off until the user signs in.
 import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
+import { createReceiptQueue } from './receipt-queue.js';
 import { db, raw, changes } from './db.js';
 
 const APP = 'hesab';
@@ -11,6 +12,17 @@ const recId = (kind, id) => `h:${kind}:${id}`;
 const state = { key: null, status: 'off', error: '', lastSync: null, cursor: null, busy: false };
 // at: record → updatedAt of the local copy; dirty: records waiting to be sent; gone: deleted locally.
 let meta = { at: {}, dirty: {}, gone: {} };
+const receipts = createReceiptQueue({
+  load: async () => (await db.get('receiptQueue')) || [],
+  save: rows => raw.set('receiptQueue', rows),
+  send: async row => {
+    if (row.space !== state.key) throw Error('Receipt belongs to a different sync space');
+    const data = row.undo
+      ? await rpc('pos_reverse_bill', { p_key: state.key, p_series: row.series, p_tx: row.existing })
+      : await rpc('pos_receive_bill', { p_key: state.key, p_series: row.series, p_existing: row.existing, p_expected: row.amount });
+    if (!data || typeof data !== 'string') throw Error('Receipt was not acknowledged');
+  },
+});
 const listeners = new Set();
 const emit = () => { for (const fn of listeners) fn(state); };
 const set = patch => { Object.assign(state, patch); emit(); };
@@ -223,6 +235,7 @@ export const sync = {
   },
 
   async start(key) {
+    if (await receipts.pending() && key !== state.key) throw Error('ابتدا درخواست پرداخت قبلی را همگام کنید');
     state.key = key;
     await raw.set('syncKey', key);
     state.cursor = null;
@@ -234,6 +247,7 @@ export const sync = {
 
   // Switching off keeps the data on this device; it just stops travelling.
   async signOut() {
+    if (await receipts.pending()) throw Error('ابتدا درخواست پرداخت را همگام کنید');
     changes.onWrite = null;
     state.key = null;
     await raw.set('syncKey', null);
@@ -245,6 +259,13 @@ export const sync = {
     await saveCoach();
     await raw.set('syncCursor', null);
     set({ status: 'off', error: '', cursor: null });
+  },
+
+  async receipt(series, existing = null, undo = false, amount = null) {
+    if (!state.key) throw Error('برای ثبت دریافت، همگام‌سازی را فعال کنید');
+    await receipts.add({ series, existing, undo, amount, space: state.key });
+    clearTimeout(timer);
+    timer = setTimeout(() => sync.run(), 300);
   },
 
   pending: () => Object.keys(meta.dirty).length,
@@ -312,6 +333,7 @@ export const sync = {
   },
   // how: 'tx' (recorded here now), 'existing' (already recorded), 'skip' (not to be collected), 'undo'.
   async answerBill(seriesId, how, txId = null) {
+    if (life.pays[seriesId]?.atomic) throw Error('این دریافت باید با مسیر تسویهٔ اتمی اصلاح شود');
     const now = new Date().toISOString();
     const p = { id: `pay_${seriesId}`, kind: 'payment', seriesId, how, txId, at: now, createdAt: life.pays[seriesId]?.createdAt || now, updatedAt: now };
     life.pays[seriesId] = p;
@@ -349,6 +371,8 @@ export const sync = {
       let changed = await pull();
       if (first) await seed();
       await push();
+      await receipts.flush();
+      changed = (await pull()) || changed;
       await pushLife();
       changed = (await pullLife()) || changed;
       await pushCoach();
