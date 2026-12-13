@@ -322,9 +322,9 @@ export const sync = {
 
   // Gordan's money for a month (YYYY-MM, the month of the students) arrived here: «زندگی من» marks that month
   // paid with this amount, unless the amount was already written there by hand.
-  async gordanPaid(month, amount, txId) {
+  async gordanPaid(month, amount) {
     const now = new Date().toISOString(), id = `gpay_${month}`;
-    const r = { id, kind: 'gordanpaid', month, amount, txId, at: now, createdAt: now, updatedAt: now };
+    const r = { id, kind: 'gordanpaid', month, amount, at: now, createdAt: now, updatedAt: now };
     life.out = life.out.filter(x => x.id !== id).concat(r);
     await saveLife();
     clearTimeout(timer); timer = setTimeout(() => sync.run(), 800);
@@ -357,6 +357,8 @@ export const sync = {
       await raw.set('syncLast', state.lastSync);
       set({ status: 'idle' });
       if (changed && sync.onRemote) await sync.onRemote();
+      // Recompute only after remote ledger changes have been applied.
+      await sync.afterPull?.();
     } catch (e) {
       set({ status: navigator.onLine ? 'error' : 'offline', error: persian(e) });
     } finally {

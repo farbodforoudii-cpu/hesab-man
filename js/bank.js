@@ -119,7 +119,8 @@ export function importRows(rows, txs, rules, mode = 'new') {
   const free = txs.filter(t => !t.bank && t.src !== 'bank');
   const linked = [], created = [];
   for (const row of rows) {
-    if (known.has(row.key)) continue;
+    if (!row.key || known.has(row.key) || !Number.isFinite(row.amount) || row.amount <= 0) continue;
+    known.add(row.key);
     let best = null, bestGap = Infinity;
     for (const t of free) {
       if (t.dir !== row.dir || Math.abs(t.amount - row.amount) > 1) continue;
@@ -145,4 +146,10 @@ export function learnRule(rules, tx) {
   const p = rules.parties[party] || (rules.parties[party] = {});
   p[tx.dir] = { type: tx.type, cat: tx.cat || null, ctx: tx.ctx || 'personal', cp: tx.cp || '', desc: tx.desc };
   return true;
+}
+
+// Stable across devices without exposing statement fields in transaction IDs.
+export async function bankId(key) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
+  return 'bank-' + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
 }
