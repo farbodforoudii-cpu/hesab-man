@@ -44,6 +44,29 @@ export const db = {
   allTx: () => run('tx', 'readonly', s => s.getAll()),
   putTx: tx => run('tx', 'readwrite', s => { s.put(tx); }).then(() => note('tx', [tx.id])),
   putManyTx: list => run('tx', 'readwrite', s => { for (const t of list) s.put(t); }).then(() => note('tx', list.map(t => t.id))),
+  async commitStatement(snapshot, writes, drops) {
+    const database = await open();
+    await new Promise((resolve, reject) => {
+      const tr = database.transaction(['tx', 'kv'], 'readwrite');
+      const tx = tr.objectStore('tx'), kv = tr.objectStore('kv');
+      const requests = [tx.getAll(), kv.get('settings'), kv.get('rules')];
+      let count = 0, stale = false;
+      tr.oncomplete = resolve;
+      tr.onabort = () => reject(stale ? Error('دفتر پس از پیش‌نمایش تغییر کرد. فایل را دوباره بررسی کنید') : tr.error);
+      for (const req of requests) req.onsuccess = () => {
+        if (++count !== requests.length) return;
+        if (JSON.stringify(requests.map(r => r.result ?? null)) !== snapshot) {
+          stale = true;
+          tr.abort();
+          return;
+        }
+        for (const row of writes) tx.put(row);
+        for (const id of drops) tx.delete(id);
+      };
+    });
+    if (writes.length) note('tx', writes.map(t=>t.id));
+    if (drops.length) note('tx', drops, true);
+  },
   deleteTx: id => run('tx', 'readwrite', s => { s.delete(id); }).then(() => note('tx', [id], true)),
   // Wiping this device is local only; sync is switched off by the caller.
   clearTx: () => run('tx', 'readwrite', s => { s.clear(); }),

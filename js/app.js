@@ -1,9 +1,10 @@
+import { positive, billRest, payable, candidates, settlement, gordanChanges } from './settlement.js';
 import { db, requestPersistence } from './db.js';
 import { sync } from './sync.js';
 import { TYPES, MAIN_TYPES, typesFor, CATEGORIES, PICKABLE_CATS, inferFromText, newId } from './model.js';
 import { buildTemplates, suggest, complete, bestTemplateForText, templateKey } from './suggest.js';
 import { blockAt, blockKey, blockLabel, buildBlocks, blockShare, buildWords, catFromWords, usuallyC2c, c2cFee, sameText, mixedDescs, descKey, PARTS, PART_HOUR } from './learn.js';
-import { parseStatement, importRows, learnRule, classify } from './bank.js';
+import { bankId, parseStatement, planStatementImport, learnRule, classify } from './bank.js';
 import { monthSummary, balanceAt, bankCheck, balances, txMonth } from './stats.js';
 import { toJalali, fromJalali, monthKey, monthLabel, shiftMonth, monthRange, monthLength, formatJalali, dayLabel, faDigits, MONTHS } from './jalali.js';
 import { fmt, fmtShort, iso, tomanWords, esc, norm } from './format.js';
@@ -101,7 +102,7 @@ async function boot() {
   await fixBlu0913();
   await fixParts0918();
   await absorbSms();
-  await reportGordan();
+  sync.afterPull = reportGordan;
   await syncParts();
   if (!S.settings.obligations) { S.settings.obligations = [{ label: 'صندوق مریم', amount: 4e6, until: '1405-11' }]; await saveSettings(); }
   // What «زندگی من» sent earlier (bills, monthly hours) is on this device already; show it before the next pull.
@@ -677,7 +678,8 @@ function smsGuess(s, ts) {
   // A deposit the size of a package «زندگی من» is waiting on: name it after that package. The package itself is
   // answered only by the «رسید» tap, which then finds this record and links it instead of counting it twice.
   if (s.dir === 'in') {
-    const b = sync.lifeInbox().find(b => Math.abs(b.total - s.amount) < 1000);
+    const bills = sync.lifeInbox().filter(b => payable(b) && Math.abs(billRest(b) - s.amount) < 1000);
+    const b = bills.length === 1 && bills[0];
     if (b) return { dir: 'in', desc: billDesc(b), type: 'income_work', cat: null, ctx: 'coaching', cp: b.name, status: 'ok' };
   }
   const e = blockAt(S.lifeDays, ts), bk = blockKey(e), where = blockLabel(e);
@@ -750,18 +752,13 @@ async function absorbSms() {
 // month and amount; there it closes that month, so the money-ahead plan stops waiting for it.
 async function reportGordan() {
   if (!sync.state.key || !canEdit()) return;
-  const sent = { ...(S.settings.gordanSent || {}) }, by = {};
-  for (const t of S.tx) {
-    if (t.dir !== 'in' || t.type !== 'income_work' || t.status !== 'ok' || !/گردان/.test(t.desc || '')) continue;
-    const m = t.period || shiftMonth(monthKey(new Date(t.ts)), -1);
-    (by[m] ||= { amount: 0, id: t.id }).amount += t.amount;
+  const sent = { ...(S.settings.gordanSent || {}) };
+  const updates = gordanChanges(S.tx, sent, ts => shiftMonth(monthKey(new Date(ts)), -1));
+  for (const { month, amount } of updates) {
+    await sync.gordanPaid(month, amount);
+    sent[month] = amount;
   }
-  let changed = false;
-  for (const [m, x] of Object.entries(by)) {
-    if (m < '1405-08' || sent[m] === x.amount) continue;
-    await sync.gordanPaid(m, x.amount, x.id); sent[m] = x.amount; changed = true;
-  }
-  if (changed) { S.settings.gordanSent = sent; await saveSettings(); }
+  if (updates.length) { S.settings.gordanSent = sent; await saveSettings(); }
 }
 
 // Bank moves that came with no SMS (an automatic bill, a refund, Blu's monthly profit, a lost SMS), found
@@ -907,7 +904,7 @@ function setupUpdates() {
   }).catch(() => {});
 }
 
-async function putTx(list) {
+async function putTx(list, statementSnapshot = null) {
   list = [].concat(list);
   const now = new Date().toISOString();
   for (const t of list) {
@@ -918,8 +915,11 @@ async function putTx(list) {
   const { put, drop } = syncRoundUps(list, now);
   const fee = syncFees(list, now);
   put.push(...fee.put); drop.push(...fee.drop);
-  await db.putManyTx([...list, ...put]);
-  for (const id of drop) await db.deleteTx(id);
+  if (statementSnapshot !== null) await db.commitStatement(statementSnapshot, [...list, ...put], drop);
+  else {
+    await db.putManyTx([...list, ...put]);
+    for (const id of drop) await db.deleteTx(id);
+  }
   refresh();
   if (list.some(t => t.part) || Object.keys(S.settings.partsSent || {}).length) syncParts();
 }
@@ -1378,7 +1378,7 @@ function bindWhat() {
 
 async function saveWhat(m) {
   const amount = Number(S.amount || 0);
-  if (!amount) return;
+  if (!positive(amount)) return;
   const g = m ? fromTpl(m) : guess(S.what, S.dir);
   const { ts, set } = whatTime(), c2c = curC2c(g);
   if (g.dir === 'in' && g.ctx === 'seenzhin') { S.step = 'amount'; S.what = ''; return seenzhinChoice(amount, ts); }
@@ -1595,6 +1595,13 @@ function bindTxSheet(root) {
     else if (f === 'pk') { const cur = pkPicked(F.pkPick, F.desc); F.pkPick = cur === v ? 'none' : v; document.getElementById('f-pk').innerHTML = pkBoxHtml(F.desc, F.pkPick, F.amount, 'data-f="pk" data-v'); }
     else if (f === 'delete') {
       const orig = S.tx.find(t => t.id === F.id);
+      if (orig?.life) {
+        if (!confirm('تسویهٔ این دوره بازگردانده شود؟')) return;
+        await sync.receipt(orig.life, orig.id, true);
+        closeSheet();
+        toast('درخواست بازگردانی در صف همگام‌سازی است');
+        return;
+      }
       closeSheet();
       await delTx(F.id);
       render();
@@ -1611,7 +1618,7 @@ function redraw(root) {
 }
 
 async function saveSheet() {
-  if (!F.amount) return toast('مبلغ را وارد کن');
+  if (!positive(F.amount)) return toast('مبلغ را وارد کن');
   const dm = F.date.match(/(\d{4})\D(\d{1,2})\D(\d{1,2})/), tm = F.time.match(/(\d{1,2})\D(\d{2})/);
   if (!dm) return toast('تاریخ را مثل ۱۴۰۵/۰۷/۲۶ بنویس');
   // Keep the precise moment unless the user actually changed date or time.
@@ -1688,7 +1695,7 @@ function storyMore() {
 // ----- «زندگی من»: finished packages waiting to be received -----
 // One tap records the income (coaching) and tells «زندگی من» the package is paid. Nothing is recorded without a tap.
 // What a package still owes: its value less the parts already linked to it.
-const billRest = b => Math.max(0, b.total - (b.got || 0));
+
 function lifeInbox() {
   const L = sync.lifeInbox();
   if (!L.length) return '';
@@ -1738,10 +1745,10 @@ function coachInbox() {
 
 async function receiveSale(id) {
   const x = sync.coachSale(id);
-  if (!x) return;
+  if (!x || !positive(x.amount)) return;
   // The same deposit already typed in or imported from the bank? Link to it instead of counting it twice.
   const paid = new Date(x.paidAt);
-  const same = S.tx.find(t => t.dir === 'in' && !t.life && !t.coach && Math.abs(t.amount - x.amount) < 1000 && Math.abs(new Date(t.ts) - paid) < 3 * 864e5);
+  const same = S.tx.find(t => t.dir === 'in' && !t.life && !t.part && !t.coach && Math.abs(t.amount - x.amount) < 1000 && Math.abs(new Date(t.ts) - paid) < 3 * 864e5);
   if (same) {
     await putTx({ ...same, coach: id, ctx: 'coaching', type: same.type || 'income_work' }); await sync.answerSale(id, 'existing', same.id); render();
     return toast(`همان دریافت «${same.desc}» قبلاً ثبت شده بود؛ به آن وصل شد`);
@@ -1781,8 +1788,12 @@ const STOP = new Set(['و', 'خانم', 'آقای', 'آقا', 'جلسه', 'جل�
 const nameWords = b => String(b.name || '').split(/[\s،,]+/).filter(w => w.length > 1 && !STOP.has(w));
 const namesMatch = (t, b) => { const txt = `${t.desc || ''} ${t.cp || ''}`; return nameWords(b).some(w => txt.includes(w)); };
 async function receiveBill(id) {
-  const b = sync.lifeBill(id);
-  if (!b) return;
+  const b = sync.lifeInbox().find(x => x.seriesId === id);
+  const plan = settlement(S.tx, b, namesMatch);
+  if (plan.action === 'invalid') {
+    render();
+    return toast('مانده و قیمت جلسه‌ها را بررسی کنید');
+  }
   const now = new Date();
   // Packages that ended before this app's start date are inside the Numbers totals already.
   const pk0 = monthKey(new Date(b.to)), startKey = S.settings.startDate ? monthKey(new Date(S.settings.startDate)) : '';
@@ -1790,32 +1801,18 @@ async function receiveBill(id) {
     await sync.answerBill(id, 'existing'); render();
     return toast(`مبلغ ${b.period} در جدول Numbers همان ماه حساب شده است؛ دوباره ثبت نشد`);
   }
-  // The same deposit typed in by hand already? Link to it instead of counting it twice.
-  const near = S.tx.filter(t => t.dir === 'in' && t.type === 'income_work' && !t.life && !t.part && Math.abs(t.amount - billRest(b)) < 1000 && new Date(t.ts) >= new Date(b.from));
-  const same = near.find(t => namesMatch(t, b));
-  // Same amount under another name: let the user choose instead of linking silently.
-  if (!same && near.length) return billOptions(id);
-  if (same) {
-    await putTx({ ...same, life: id }); await sync.answerBill(id, 'existing', same.id); render();
-    return toast(`همان دریافت «${same.desc}» قبلاً ثبت شده بود؛ به آن وصل شد`);
-  }
-  const tx = { id: newId(), ts: now.toISOString(), dir: 'in', amount: billRest(b), desc: billDesc(b), cp: b.name, type: 'income_work', cat: null,
-    ctx: 'coaching', src: 'life', life: id, created: now.toISOString(), status: 'ok' };
-  // Money for sessions of an earlier month belongs to that month.
-  const pk = monthKey(new Date(b.to));
-  if (pk < monthKey(now)) tx.period = pk;
-  await putTx(tx);
-  await sync.answerBill(id, 'tx', tx.id);
+  if (plan.action === 'review') { render(); return billOptions(id); }
+  await sync.receipt(id, plan.tx?.id ?? null, false, billRest(b));
   render();
-  toast(`ثبت شد، ${tx.desc}`, async () => { await delTx(tx.id); await sync.answerBill(id, 'undo'); render(); });
+  toast('درخواست ثبت شد. نتیجه پس از همگام‌سازی نمایش داده می‌شود.');
+
 }
 
 // Other answers: link a receipt already recorded here, mark it received elsewhere, or set it aside.
 function billOptions(id) {
   const b = sync.lifeBill(id);
   if (!b) return;
-  const from = new Date(b.from);
-  const same = S.tx.filter(t => t.dir === 'in' && !t.life && !t.part && Math.abs(t.amount - billRest(b)) < 1000 && new Date(t.ts) >= from)
+  const same = candidates(S.tx, b)
     .sort((x, y) => (namesMatch(y, b) - namesMatch(x, b)) || y.ts.localeCompare(x.ts)).slice(0, 4);
   openSheet(`<div class="sheet-nav"><span></span><b>${esc(b.name)}</b><button class="link" data-close>بستن</button></div>
     <p class="foot" style="margin:0 4px 12px">${esc(billDesc(b))}، ${iso(fmt(billRest(b)))} تومان${b.got ? ` (از ${iso(fmt(b.total))}؛ بقیه رسیده)` : ''}</p>
@@ -1824,7 +1821,11 @@ function billOptions(id) {
     <div class="group" style="margin-top:14px">
       <button class="cell" data-act="elsewhere"><span>جای دیگری ثبت شده است</span></button>
       <button class="cell danger" data-act="skip">این طلب دریافت نمی‌شود</button></div>`, {
-    link: async v => { const t = S.tx.find(x => x.id === v); if (!t) return; await putTx({ ...t, life: id }); await sync.answerBill(id, 'existing', v); closeSheet(); render(); toast('به همان دریافت وصل شد'); },
+    link: async v => { const current = sync.lifeInbox().find(x => x.seriesId === id);
+      if (!payable(current) || S.tx.some(x => x.life === id)) return;
+      const t = candidates(S.tx, current).find(x => x.id === v);
+      if (!t) return;
+      await sync.receipt(id, t.id, false, billRest(current)); closeSheet(); render(); toast('درخواست پیوند در صف همگام‌سازی است'); },
     elsewhere: async () => { await sync.answerBill(id, 'existing'); closeSheet(); render(); toast('در «زندگی من» پرداخت‌شده ثبت می‌شود'); },
     skip: async () => { await sync.answerBill(id, 'skip'); closeSheet(); render(); toast('کنار گذاشته شد'); },
   });
@@ -3532,6 +3533,7 @@ function syncSection() {
       <div class="cell"><span>وضعیت</span><span class="sec ${s.status === 'error' ? 'red' : ''}">${status}</span></div>
       <button class="cell" data-act="sync-copy"><span class="tint">کپی کد برای دستگاه دیگر</span><span class="sec" dir="ltr">${esc(s.key.slice(0, 5))}-•••••</span></button>
       <button class="cell" data-act="sync-now"><span class="tint">همگام‌سازی اکنون</span>${pending ? `<span class="sec">${faDigits(pending)} مورد در انتظار</span>` : ''}</button>
+      ${s.receiptReview ? `<button class="cell" data-act="receipt-review-clear"><span>پاک کردن درخواست‌های ردشده</span><span class="sec">${faDigits(s.receiptReview)}</span></button>` : ''}
       <button class="cell" data-act="sync-out"><span class="tint">خاموش کردن روی این دستگاه</span></button>
     </div>
     <p class="foot">${err}کد را مثل رمز نگه دار.</p>`;
@@ -3713,17 +3715,54 @@ async function importBackupData(data) {
   return add.length;
 }
 
+let importingStatement = false;
 async function importXlsx(file) {
-  if (!window.XLSX) throw new Error('لحظه‌ای صبر کن و دوباره امتحان کن');
-  const wb = window.XLSX.read(await file.arrayBuffer(), { type: 'array' });
-  const rows = window.XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true });
-  const st = parseStatement(rows);
-  const newRows = st.rows.filter(r => r.ts >= (S.settings.startDate || ''));
-  const { linked, created } = importRows(newRows, S.tx, S.rules, 'new');
-  await putTx([...linked, ...created]);
-  S.settings.lastBankImport = new Date().toISOString();
-  await saveSettings();
-  return { linked: linked.length, created: created.length, pending: created.filter(t => t.status === 'pending').length };
+  if (importingStatement) throw Error('یک صورت‌حساب در حال بررسی است');
+  importingStatement = true;
+  try {
+    if (!window.XLSX) throw Error('لحظه‌ای صبر کن و دوباره امتحان کن');
+    if (file.size > 2 * 1024 * 1024) throw Error('فایل صورت‌حساب بزرگ است');
+    const wb = window.XLSX.read(await file.arrayBuffer(), { type: 'array' });
+    const rows = window.XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true });
+    const st = parseStatement(rows, { strict: true });
+    const stored = await Promise.all([db.allTx(), db.get('settings'), db.get('rules')]);
+    const [records, settings, rules] = stored;
+    const snapshot = JSON.stringify(stored.map(v=>v??null));
+    const newRows = st.rows.filter(r => r.ts >= (settings?.startDate || ''));
+    const plan = planStatementImport(newRows, records, rules || {});
+    if (plan.blocked.length) throw Error(
+      `ثبت انجام نشد. ردیف‌های ${plan.blocked.slice(0,12).map(faDigits).join('، ')} در فهرست بررسیِ دوره، به تطبیق دستی نیاز دارند`);
+    const { linked, created, skipped } = plan;
+    if (!created.length && !linked.length) return { skipped, linked: 0, created: 0, pending: 0 };
+    const incoming = created.filter(t=>t.dir==='in').reduce((a,t)=>a+t.amount,0);
+    const outgoing = created.filter(t=>t.dir==='out').reduce((a,t)=>a+t.amount,0);
+    const pending = created.filter(t=>t.status==='pending').length;
+    const categories = new Map();
+    for (const t of created) {
+      const label = CATEGORIES[t.cat]?.label || TYPES[t.type]?.label || 'نیازمند بررسی';
+      categories.set(label,(categories.get(label)||0)+1);
+    }
+    if (!confirm([
+      'پیش‌نمایش صورت‌حساب بلو',
+      `تراکنش تازه: ${faDigits(created.length)}، پیوند به ثبت موجود: ${faDigits(linked.length)}`,
+      `ورودی تازه: ${fmt(incoming)} تومان، خروجی تازه: ${fmt(outgoing)} تومان`,
+      `تکراری: ${faDigits(skipped)}، پیش از شروع دفتر: ${faDigits(st.rows.length-newRows.length)}، نیازمند دسته‌بندی: ${faDigits(pending)}`,
+      [...categories].map(([label,count])=>`${label} ${faDigits(count)}`).join('، '),
+      'همین تغییرها در حساب من ثبت شوند؟',
+    ].filter(Boolean).join('\n'))) return { cancelled: true };
+    await Promise.all(created.map(async t => { t.id = await bankId(t.bank.key); }));
+    S.tx = records;
+    try {
+      await putTx([...linked, ...created], snapshot);
+    } catch (error) {
+      S.tx = await db.allTx();
+      refresh();
+      throw error;
+    }
+    S.settings.lastBankImport = new Date().toISOString();
+    await saveSettings();
+    return { skipped, linked: linked.length, created: created.length, pending };
+  } finally { importingStatement = false; }
 }
 
 // ---------- events ----------
@@ -3846,6 +3885,12 @@ document.addEventListener('click', async e => {
       catch (err) { sync.state.error = err.message; } finally { b.disabled = false; render(); }
     }
     else if (a === 'sync-copy') { await copyText(sync.state.key); toast('کد کپی شد'); }
+    else if (a === 'receipt-review-clear') {
+      if (confirm('پس از بررسی مانده و واریزی‌ها، فقط درخواست‌های ردشده از صف این دستگاه پاک شوند؟')) {
+        await sync.clearReceiptReview();
+        render();
+      }
+    }
     else if (a === 'sync-now') { await sync.run(); render(); }
     else if (a === 'refresh') refreshAll(b);
     else if (a === 'sms-key') await newDropKey();
@@ -3885,6 +3930,7 @@ document.addEventListener('change', async e => {
       toast(n ? `${faDigits(n)} مورد وارد شد` : S.history ? 'خلاصهٔ ماه‌های قبل وارد شد' : 'چیز جدیدی نبود');
     } else if (e.target.id === 'file-xlsx') {
       const r = await importXlsx(f);
+      if (r.cancelled) { e.target.value = ''; return; }
       if (r.pending) { S.view = 'list'; S.listFilter = 'pending'; }
       render();
       toast(r.created || r.linked ? `${faDigits(r.linked + r.created)} ردیف بانک بررسی شد` : 'مورد جدیدی نبود');

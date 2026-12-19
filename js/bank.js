@@ -1,12 +1,12 @@
 // Blu Bank statement import: parsing, classification and matching against manual entries.
-import { parseJalaliString } from './jalali.js';
+import { parseJalaliString, toJalali } from './jalali.js';
 import { norm } from './format.js';
 import { newId } from './model.js';
 
 const HEADERS = { balance: 'مانده', out: 'برداشت', in: 'واریز', ttype: 'نوع تراکنش', desc: 'شرح سند', doc: 'شماره سند', date: 'تاریخ' };
 
 // rows: array of arrays (SheetJS sheet_to_json with header:1)
-export function parseStatement(rows) {
+export function parseStatement(rows, { strict = false } = {}) {
   let hi = -1, cols = {};
   let opening = null;
   for (let i = 0; i < rows.length; i++) {
@@ -22,12 +22,24 @@ export function parseStatement(rows) {
     }
   }
   if (hi < 0) throw new Error('ساختار فایل بلو شناخته نشد');
+  if (strict && ['in','out','doc','date'].some(k=>cols[k]===undefined)) {
+    throw Error('ستون‌های تاریخ، جهت و شمارهٔ سند لازم‌اند');
+  }
   const out = [];
   for (let i = hi + 1; i < rows.length; i++) {
     const r = rows[i] || [];
     const date = parseJalaliString(r[cols.date]);
-    if (!date) continue;
     const inn = Number(r[cols.in] || 0), outv = Number(r[cols.out] || 0);
+    if (strict && [r[cols.in],r[cols.out],r[cols.doc],r[cols.date]].some(x=>String(x??'').trim())) {
+      const d=String(r[cols.date]??'').trim();
+      const parts=d.match(/^(\d{4})\/(0?[1-9]|1[0-2])\/(0?[1-9]|[12]\d|3[01])(?: (?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)?$/);
+      const j=date && toJalali(date);
+      if (!parts || !j || [j.jy,j.jm,j.jd].some((v,k)=>v!==+parts[k+1]) ||
+        !String(r[cols.doc]??'').trim() || [inn,outv].some(n=>!Number.isSafeInteger(n)||n<0) || (inn>0)===(outv>0)) {
+        throw Error('ردیف '+(i+1)+' صورت‌حساب نیاز به بررسی دارد');
+      }
+    }
+    if (!date) continue;
     if (!inn && !outv) continue;
     const desc = norm(r[cols.desc]);
     const row = {
@@ -119,7 +131,8 @@ export function importRows(rows, txs, rules, mode = 'new') {
   const free = txs.filter(t => !t.bank && t.src !== 'bank');
   const linked = [], created = [];
   for (const row of rows) {
-    if (known.has(row.key)) continue;
+    if (!row.key || known.has(row.key) || !Number.isFinite(row.amount) || row.amount <= 0) continue;
+    known.add(row.key);
     let best = null, bestGap = Infinity;
     for (const t of free) {
       if (t.dir !== row.dir || Math.abs(t.amount - row.amount) > 1) continue;
@@ -145,4 +158,60 @@ export function learnRule(rules, tx) {
   const p = rules.parties[party] || (rules.parties[party] = {});
   p[tx.dir] = { type: tx.type, cat: tx.cat || null, ctx: tx.ctx || 'personal', cp: tx.cp || '', desc: tx.desc };
   return true;
+}
+
+// Stable across devices without exposing statement fields in transaction IDs.
+export async function bankId(key) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
+  return 'bank-' + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// The preview never mutates the ledger or learns new rules. Only unique, exact
+// manual matches can be linked. Ambiguous matches block the entire statement.
+export function planStatementImport(rows, txs, rules = {}) {
+  const blocked = [], linked = [], created = [];
+  const groups = new Map(), old = new Map(), claims = new Map();
+  let skipped = 0;
+  const valid = row => typeof row?.key === 'string' && row.key.length > 0 &&
+    typeof row.doc === 'string' && row.doc.trim() &&
+    Number.isFinite(Date.parse(row.ts)) && ['in', 'out'].includes(row.dir) &&
+    Number.isFinite(row.amount) && row.amount > 0 && Number.isSafeInteger(Math.round(row.amount * 10)) &&
+    Math.abs(Math.round(row.amount * 10) - row.amount * 10) < 1e-7;
+  const signature = row => JSON.stringify([row.ts, row.dir, row.amount, row.balance, row.ttype, row.desc]);
+  for (const tx of txs) if (tx.bank?.key) {
+    if (!old.has(tx.bank.key)) old.set(tx.bank.key, []);
+    old.get(tx.bank.key).push(tx);
+  }
+  for (const [i, row] of rows.entries()) {
+    if (!valid(row)) { blocked.push(i+1); continue; }
+    if (!groups.has(row.key)) groups.set(row.key, []);
+    groups.get(row.key).push({ row, n: i+1 });
+  }
+  for (const group of groups.values()) {
+    const [{ row, n }] = group;
+    if (group.some(x => signature(x.row) !== signature(row))) {
+      blocked.push(...group.map(x => x.n));
+      continue;
+    }
+    skipped += group.length-1;
+    const known = old.get(row.key);
+    if (known) {
+      if (known.length === 1 && known[0].status !== 'void' && known[0].dir === row.dir && known[0].amount === row.amount) skipped++;
+      else blocked.push(n);
+      continue;
+    }
+    const matches = txs.filter(t => !t.bank && t.src !== 'bank' && t.status !== 'void' && !t.feeOf &&
+      t.dir === row.dir && Math.abs(t.amount-row.amount) <= 1 &&
+      Math.abs(Date.parse(t.ts)-Date.parse(row.ts)) <= 3*864e5);
+    if (!matches.length) { created.push(bankToTx(row, classify(row, rules))); continue; }
+    if (matches.length !== 1 || matches[0].amount !== row.amount) { blocked.push(n); continue; }
+    const t = matches[0], prior = claims.get(t.id);
+    if (prior !== undefined) { blocked.push(prior, n); continue; }
+    claims.set(t.id, n);
+    const bank = { key: row.key, name: row.name, party: row.party, terminal: row.terminal,
+      ttype: row.ttype, desc: row.desc, balance: row.balance };
+    linked.push({ ...t, bank });
+  }
+  if (blocked.length) return { blocked: [...new Set(blocked)].sort((a,b)=>a-b), skipped, linked: [], created: [] };
+  return { blocked, skipped, linked, created };
 }
