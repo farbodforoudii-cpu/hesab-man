@@ -1,9 +1,10 @@
 import { db, requestPersistence } from './db.js';
+import { smsTimestamp, smsEvidence, bankSmsClassification, planSmsIntake, manualSmsCandidates, smsBalanceStatus } from './sms-intake.js';
 import { sync } from './sync.js';
 import { TYPES, MAIN_TYPES, typesFor, CATEGORIES, PICKABLE_CATS, inferFromText, newId } from './model.js';
 import { buildTemplates, suggest, complete, bestTemplateForText, templateKey } from './suggest.js';
 import { blockAt, blockKey, blockLabel, buildBlocks, blockShare, buildWords, catFromWords, usuallyC2c, c2cFee, sameText, mixedDescs, descKey, PARTS, PART_HOUR } from './learn.js';
-import { parseStatement, importRows, learnRule, classify } from './bank.js';
+import { bankId, parseStatement, checkStatementBalances, planStatementImport, learnRule, classify } from './bank.js';
 import { monthSummary, balanceAt, bankCheck, balances, txMonth } from './stats.js';
 import { toJalali, fromJalali, monthKey, monthLabel, shiftMonth, monthRange, monthLength, formatJalali, dayLabel, faDigits, MONTHS } from './jalali.js';
 import { fmt, fmtShort, iso, tomanWords, esc, norm } from './format.js';
@@ -100,14 +101,16 @@ async function boot() {
   await fixBlu0909();
   await fixBlu0913();
   await fixParts0918();
-  await absorbSms();
+  // Do not process cached SMS before pulling newer reconciled records.
+  if (!sync.state.key) await absorbSms();
   await reportGordan();
   await syncParts();
   if (!S.settings.obligations) { S.settings.obligations = [{ label: 'صندوق مریم', amount: 4e6, until: '1405-11' }]; await saveSettings(); }
   // What «زندگی من» sent earlier (bills, monthly hours) is on this device already; show it before the next pull.
   if (sync.state.key) render();
   sync.onChange(() => { if (S.view === 'settings' && !document.querySelector('#sync-code:focus')) render(); });
-  sync.run();
+  await sync.run();
+  if (sync.state.key && sync.state.status === 'idle') await absorbSms();
 }
 
 // Live prices: keep the last copy for offline use; redraw the screens that show money in assets.
@@ -657,31 +660,25 @@ async function fixBuys() {
 }
 
 // ----- Blu SMS -----
-// The iPhone Shortcut sends every Blu SMS to the server (amount, direction, balance, date, time).
-// Each one either joins a record already typed (same direction and amount within 36 hours) or becomes a
-// record of its own: named from his habits and his «زندگی من» calendar when sure, otherwise left for review.
-// After that, the app's balance at the SMS moment is compared with the balance Blu printed in it.
+// SMS arrival is bank evidence, not proof of purchase intent or a missing transaction.
 const hhmm = d => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-function smsTs(s) {
-  const [y, m, d] = s.date.split('-').map(Number), [h, mi] = s.time.split(':').map(Number);
-  return fromJalali(y, m, d, h, mi);
-}
-const smsTwin = (dir, amount, ts) => S.tx.filter(t => t.smsAuto && t.dir === dir && Math.abs(t.amount - amount) < 1 && Math.abs(new Date(t.ts) - ts) < 36 * 36e5)
-  .sort((a, b) => Math.abs(new Date(a.ts) - ts) - Math.abs(new Date(b.ts) - ts))[0];
-
-// A payment Farbod said is coming (e.g. the rest of a purchase): the SMS with that exact amount takes its name.
-const expected = (s, ts) => (S.settings.expect || []).find(x => x.dir === s.dir && Math.abs(x.amount - s.amount) < 1 && (!x.until || ts.toISOString() <= x.until));
+const smsTs = smsTimestamp;
 function smsGuess(s, ts) {
-  const x = expected(s, ts);
-  if (x) return { dir: x.dir, desc: x.desc, type: x.type, cat: x.cat || null, ctx: x.ctx || 'personal', cp: '', status: 'ok' };
+  const xs = (S.settings.expect || []).filter(x => x.dir === s.dir && Math.abs(x.amount - s.amount) < 0.05 && (!x.until || ts.toISOString() <= x.until));
+  const x = xs.length === 1 ? xs[0] : null;
+  if (x) return { dir: x.dir, desc: x.desc, type: x.type, cat: x.cat || null, ctx: x.ctx || 'personal', cp: '', reason: 'پرداخت مورد انتظار؛ نیاز به تأیید' };
   // A deposit the size of a package «زندگی من» is waiting on: name it after that package. The package itself is
   // answered only by the «رسید» tap, which then finds this record and links it instead of counting it twice.
   if (s.dir === 'in') {
-    const b = sync.lifeInbox().find(b => Math.abs(b.total - s.amount) < 1000);
-    if (b) return { dir: 'in', desc: billDesc(b), type: 'income_work', cat: null, ctx: 'coaching', cp: b.name, status: 'ok' };
+    const bills = sync.lifeInbox().filter(b => Math.abs(billRest(b) - s.amount) < 0.05);
+    const b = bills.length === 1 ? bills[0] : null;
+    if (b) return { dir: 'in', desc: billDesc(b), type: 'income_work', cat: null, ctx: 'coaching', cp: b.name, period: monthKey(new Date(b.to)), reason: 'مبلغ با مانده دوره برابر است؛ نیاز به تأیید' };
   }
-  const e = blockAt(S.lifeDays, ts), bk = blockKey(e), where = blockLabel(e);
-  const res = suggest(S.tpl, s.amount, ts, { dir: s.dir, limit: 6 });
+  // Convert the Tehran instant to wall time for the existing local context ranking.
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Tehran', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23' }).formatToParts(ts).map(p => [p.type,p.value]));
+  const wall = new Date(+parts.year,+parts.month-1,+parts.day,+parts.hour,+parts.minute);
+  const e = blockAt(S.lifeDays, wall), bk = blockKey(e), where = blockLabel(e);
+  const res = suggest(S.tpl, s.amount, wall, { dir: s.dir, limit: 6 });
   for (const r of res) r.score += 3 * blockShare(S.blocks, bk, r.t.key);
   // A pattern that is the usual thing in this block, even when the amount alone did not point to it.
   const B = bk && S.blocks[bk];
@@ -693,56 +690,105 @@ function smsGuess(s, ts) {
     if (r) r.score = Math.max(r.score, sc); else res.push({ t: m, score: sc });
   }
   res.sort((a, b) => b.score - a.score);
-  if (res[0] && res[0].score >= 6) return { ...fromTpl(res[0].t), status: 'ok', where };
-  return { dir: s.dir, desc: s.dir === 'out' ? 'برداشت بلو' : 'واریز بلو', type: s.dir === 'out' ? 'expense' : null, cat: null, ctx: 'personal', cp: '', status: 'pending', where };
+  if (res[0] && res[0].score >= 6 && res[0].t.count >= 2 && (!res[1] || res[0].score - res[1].score >= 2)) return { ...fromTpl(res[0].t), reason: 'پیشنهاد از سابقه تأییدشده و زمان فعالیت', where };
+  return null;
 }
 
-async function absorbSms() {
-  if (!canEdit() || !S.settings.startDate) return;
-  refresh(); // the «زندگی من» calendar is ready only after sync has started
-  const done = { ...(S.settings.smsDone || {}) }, now = new Date().toISOString();
-  // An SMS already behind a record (its own or one it joined) is never processed again, even if the
-  // «done» list was lost (an older copy of the settings from another device): records are the source of truth.
-  const has = new Set(S.tx.filter(t => t.sms).map(t => t.sms));
-  const L = sync.smsList().filter(s => !done[s.id] && !has.has(s.id) && !S.tx.some(t => t.id === 'sms-' + s.id) && s.date && s.time && s.amount > 0);
+
+function observedSms(s) {
+  const explicit = bankSmsClassification(s);
+  const hint = explicit ? null : smsGuess(s, smsTs(s));
+  return { id: 'sms-' + s.id, ts: smsTs(s).toISOString(), amount: s.amount, dir: s.dir,
+    desc: s.dir === 'out' ? 'برداشت بلو' : 'واریز بلو', type: null, cat: null, ctx: 'personal', cp: '', status: 'pending', ...explicit,
+    src: 'sms', sms: s.id, smsObserved: smsEvidence(s), smsAuto: true, ...(hint ? { smsHint: hint } : {}), created: new Date().toISOString() };
+}
+function linkedSms(t, s) {
+  return { ...t, sms: s.id, smsObserved: smsEvidence(s), ...(t.bank || t.feeOf ? {} : { ts: smsTs(s).toISOString(), timeSet: true }) };
+}
+// Writing an observed SMS must not trigger guessed card fees or round-ups.
+async function writeSmsTx(list) {
+  if (!list.length) return;
+  const now = new Date().toISOString();
+  for (const t of list) t.updated = now;
+  await db.putManyTx(list);
+  const by = new Map(S.tx.map(t => [t.id,t]));
+  for (const t of list) by.set(t.id,t);
+  S.tx = [...by.values()];
+  refresh();
+}
+let smsRunning = null;
+function absorbSms() {
+  if (smsRunning) return smsRunning;
+  smsRunning = absorbSmsOnce().finally(() => { smsRunning = null; });
+  return smsRunning;
+}
+async function absorbSmsOnce() {
+  if (!S.settings.startDate) return;
+  refresh();
+  const done = { ...(S.settings.smsDone || {}) };
+  const plan = planSmsIntake(sync.smsList(), S.tx, done, S.settings.startDate);
+  S.smsReviews = plan.actions.filter(a => a.kind === 'review');
+  S.smsWaiting = plan.actions.length;
+  // The phone is the intake writer. Tablet edits may be enabled for other tasks.
+  if (!canEdit() || isTablet()) { render(); return; }
   const put = [];
-  // Card-to-card or card purchase, read from Blu's own balances: when the SMS before this one printed a
-  // balance, (balance before − amount − balance after) is what the bank took on top; if that equals the
-  // card-to-card fee for this amount, the payment was card-to-card. Any bank move without an SMS in
-  // between breaks the equality, so nothing is guessed.
-  const ALL = sync.smsList().filter(s => s.bal != null && s.date && s.time).sort((a, b) => smsTs(a) - smsTs(b));
-  const isC2c = s => { const i = ALL.findIndex(x => x.id === s.id), p = i > 0 ? ALL[i - 1] : null;
-    if (!p || s.dir !== 'out' || s.bal == null) return false;
-    const fee = Math.round(p.bal - s.amount - s.bal);
-    return fee > 0 && fee === c2cFee(s.amount); };
-  for (const s of L) {
-    const ts = smsTs(s);
-    if (ts.toISOString() < S.settings.startDate) { done[s.id] = 'old'; continue; }
-    const pool = S.tx.filter(t => !put.some(p => p.id === t.id));
-    // A separate SMS for a card-to-card fee: mark the payment it belongs to instead.
-    if (s.dir === 'out') {
-      const pay = pool.find(t => t.dir === 'out' && !t.feeOf && c2cFee(t.amount) === s.amount && Math.abs(new Date(t.ts) - ts) < 5 * 6e4 && t.amount !== s.amount);
-      if (pay) { if (!pay.c2c) put.push({ ...pay, c2c: true }); done[s.id] = pay.id + 'f'; continue; }
-    }
-    const same = pool.filter(t => t.dir === s.dir && !t.sms && !t.feeOf && !isRound(t) && Math.abs(t.amount - s.amount) < 1 && Math.abs(new Date(t.ts) - ts) < 36 * 36e5)
-      .sort((a, b) => Math.abs(new Date(a.ts) - ts) - Math.abs(new Date(b.ts) - ts))[0];
-    if (same) { put.push({ ...same, sms: s.id, ts: ts.toISOString(), timeSet: true, ...(isC2c(s) ? { c2c: true } : {}) }); done[s.id] = same.id; continue; }
-    const g = smsGuess(s, ts), ex = expected(s, ts);
-    if (ex) S.settings.expect = S.settings.expect.filter(y => y !== ex);
-    const tx = { id: 'sms-' + s.id, ts: ts.toISOString(), amount: s.amount, ...g, dir: s.dir, src: 'sms', sms: s.id, smsAuto: true, created: now };
-    if (isC2c(s)) tx.c2c = true;
-    if (tx.type !== 'expense') tx.cat = null;
-    if (!tx.where) delete tx.where;
-    put.push(tx); done[s.id] = tx.id;
+  for (const id of plan.old) done[id] = 'old';
+  for (const a of plan.actions) {
+    if (a.kind === 'review') continue;
+    const t = a.kind === 'link' ? linkedSms(a.tx, a.sms) : observedSms(a.sms);
+    put.push(t); done[a.sms.id] = t.id;
   }
-  if (put.length) await putTx(put);
-  await chainGaps();
-  const gap = await checkSmsBalance();
-  if (L.length || JSON.stringify(gap) !== JSON.stringify(S.settings.smsGap ?? null)) {
+  await writeSmsTx(put);
+  const gap = smsBalanceStatus(sync.smsList(), S.tx, S.settings);
+  if (put.length || plan.old.length || JSON.stringify(gap) !== JSON.stringify(S.settings.smsGap ?? null)) {
     S.settings.smsDone = done; S.settings.smsGap = gap;
     await saveSettings();
-    render();
   }
+  S.smsWaiting = S.smsReviews.length;
+  render();
+}
+function smsReviewInbox() {
+  const L = S.smsReviews || [];
+  if (!L.length) return '';
+  return `<div class="section-title">تطبیق پیامک بلو</div><div class="group life-inbox">${L.map(a => `<button class="cell" data-act="sms-review" data-v="${esc(a.sms.id)}"><span class="li-txt"><b>${a.sms.dir === 'in' ? 'واریز' : 'برداشت'} ${fmt(a.sms.amount)}</b><small>${faDigits(a.sms.date)}، ${faDigits(a.sms.time)}؛ ${faDigits(a.candidates.length)} ثبت مشابه</small></span><span class="sec">بررسی</span></button>`).join('')}</div><p class="foot">برای جلوگیری از ثبت دو بار، این پیامک هنوز به دفتر اضافه نشده است.</p>`;
+}
+function reviewSms(id) {
+  if (!canEdit() || isTablet()) return toast('تطبیق پیامک را روی گوشی انجام بده');
+  const a = planSmsIntake(sync.smsList(), S.tx, S.settings.smsDone || {}, S.settings.startDate).actions.find(x => x.kind === 'review' && x.sms.id === id);
+  if (!a) return toast('پیامک دیگر نیاز به بررسی ندارد');
+  openSheet(`<div class="sheet-nav"><span></span><b>تطبیق پیامک بلو</b><button class="link" data-close>بستن</button></div><p class="foot">${fmt(a.sms.amount)} تومان، ${faDigits(a.sms.date)} ${faDigits(a.sms.time)}؛ همان تراکنش است یا جدا؟</p><div class="group">${a.candidates.map(t => `<button class="cell" data-act="link" data-v="${esc(t.id)}"><span class="li-txt"><b>${esc(t.desc)}</b><small>${esc(dayLabel(new Date(t.ts)))}، ${faDigits(hhmm(new Date(t.ts)))}</small></span>${ICON.chevL}</button>`).join('')}<button class="cell" data-act="distinct"><span>تراکنش جداگانه است</span>${ICON.chevL}</button></div>`,
+  { link: v => resolveSms(id,v), distinct: () => resolveSms(id,null) });
+}
+async function resolveSms(id, txId) {
+  if (smsRunning || !canEdit() || isTablet()) return toast('ابتدا همگام‌سازی تمام شود');
+  const a = planSmsIntake(sync.smsList(), S.tx, S.settings.smsDone || {}, S.settings.startDate).actions.find(x => x.kind === 'review' && x.sms.id === id);
+  if (!a) return toast('این پیامک قبلاً بررسی شده');
+  const t = txId ? a.candidates.find(x => x.id === txId) : null;
+  if (txId && !t) return toast('ثبت تغییر کرده؛ دوباره بررسی کن');
+  closeSheet();
+  const record = t ? linkedSms(t,a.sms) : observedSms(a.sms);
+  await writeSmsTx([record]);
+  S.settings.smsDone = { ...(S.settings.smsDone || {}), [id]: record.id };
+  await saveSettings(); await absorbSms();
+  toast('پیامک تطبیق داده شد');
+}
+// Manual entry can refer to an already observed transaction; require the user's explicit choice.
+function offerManualSms(tx, onNew) {
+  const L = manualSmsCandidates(tx,S.tx);
+  if (!L.length) return false;
+  openSheet(`<div class="sheet-nav"><span></span><b>این مبلغ از بلو آمده</b><button class="link" data-close>لغو</button></div><p class="foot">به پیامک موجود وصل شود یا پرداخت جداگانه است؟</p><div class="group">${L.map(t => `<button class="cell" data-act="link" data-v="${esc(t.id)}"><span class="li-txt"><b>${esc(t.desc)}</b><small>${esc(dayLabel(new Date(t.ts)))}، ${faDigits(hhmm(new Date(t.ts)))}</small></span>${ICON.chevL}</button>`).join('')}<button class="cell" data-act="distinct"><span>ثبت جداگانه</span>${ICON.chevL}</button></div>`, {
+    link: async v => {
+      const current = manualSmsCandidates(tx,S.tx).find(t => t.id === v);
+      if (!current) return toast('ثبت تغییر کرده؛ دوباره بررسی کن');
+      const { id, ts, src, created, updated, timeSet, ...what } = tx;
+      const merged = { ...current, ...what, smsAuto: false };
+      delete merged.smsHint;
+      closeSheet(); await putTx(merged); render();
+      toast('به پیامک بلو وصل شد', async () => { await putTx(current); });
+    },
+    distinct: () => { closeSheet(); return onNew(); }
+  });
+  return true;
 }
 
 // Gordan pays a month's students around the 18th of the next month. Each such receipt here (work income named
@@ -762,84 +808,6 @@ async function reportGordan() {
     await sync.gordanPaid(m, x.amount, x.id); sent[m] = x.amount; changed = true;
   }
   if (changed) { S.settings.gordanSent = sent; await saveSettings(); }
-}
-
-// Bank moves that came with no SMS (an automatic bill, a refund, Blu's monthly profit, a lost SMS), found
-// from Blu's own numbers: between two SMS, balance after = balance before ± the amount (− the fee of a
-// card-to-card). Whatever is left over moved without an SMS, between those two moments, to the toman.
-// SMS of the same minute are read as one step (their order is unknown). If the app already has records
-// without SMS in that stretch (a fee, a bill typed by hand, a fix), they count first; only what is still
-// missing becomes a «منتظر» record with the exact amount, for the user to name. It counts in the balance at
-// once, so the app's balance equals the bank's after every SMS. Starts after the last statement checked.
-const CHAIN_FROM = '1405-09-13 02:24';
-async function chainGaps() {
-  const from = S.settings.chainFrom || CHAIN_FROM, seen = { ...(S.settings.chainSeen || {}) };
-  const L = sync.smsList().filter(x => x.bal != null && x.date && x.time && x.amount > 0);
-  const steps = [];
-  for (const x of L) { const k = `${x.date} ${x.time}`, last = steps[steps.length - 1]; if (last && last.k === k) last.list.push(x); else steps.push({ k, list: [x] }); }
-  const add = [], now = new Date().toISOString();
-  // The balance after a step: with several SMS in one minute, the printed balance nearest to what the step should end at.
-  const endOf = (st, prev) => { const want = prev + st.list.reduce((a, x) => a + (x.dir === 'in' ? x.amount : -x.amount), 0);
-    return st.list.map(x => x.bal).sort((a, b) => Math.abs(a - want) - Math.abs(b - want))[0]; };
-  let before = steps.length ? steps[0].list[steps[0].list.length - 1].bal : 0;
-  for (let i = 1; i < steps.length; i++) {
-    const P = steps[i - 1], C = steps[i];
-    const prev = before, after = C.list.length > 1 ? endOf(C, prev) : C.list[0].bal;
-    before = after;
-    if (P.k < from) continue;
-    let moved = 0;
-    for (const x of C.list) moved += x.dir === 'in' ? x.amount : -x.amount;
-    const fromBal = prev;
-    let r = Math.round(after - fromBal - moved);
-    if (!r) continue;
-    const t0 = new Date(smsTs({ date: P.k.slice(0, 10), time: P.k.slice(11) }).getTime() + 59e3), t1 = new Date(smsTs({ date: C.k.slice(0, 10), time: C.k.slice(11) }).getTime() + 59e3);
-    const id = 'nosms-' + C.list[0].id;
-    // Made once only: one deleted by hand (it was recorded another way) never comes back.
-    if (seen[id] || S.tx.some(t => t.id === id)) continue;
-    // Records without an SMS already in this stretch (fees ride one second after their payment).
-    const known = S.tx.filter(t => !t.sms && t.id !== id && !String(t.id).startsWith('nosms-') && new Date(t.ts) > t0 && new Date(t.ts) <= t1)
-      .reduce((a, t) => a + (t.dir === 'in' ? t.amount : -t.amount), 0);
-    r = Math.round(r - known);
-    if (Math.abs(r) < 1) continue;
-    // Exactly the card-to-card fee of a payment in this step: that payment was card-to-card.
-    const pays = C.list.map(x => S.tx.find(t => t.sms === x.id)).filter(t => t && t.dir === 'out' && !t.c2c);
-    const pay = pays.find(t => c2cFee(t.amount) === -r);
-    if (pay) { add.push({ ...pay, c2c: true }); continue; }
-    // A card-to-card fee and a move with no SMS in the same stretch (e.g. a deposit came, then a card-to-card):
-    // the leftover is round only once the fee is taken out. Bank fees end in 50 or 00; deposits and bills
-    // that come without an SMS are whole thousands far more often, so the fee is split off only when that makes
-    // the rest a whole thousand and it was not one before.
-    const pay2 = r % 1000 ? pays.find(t => (r + c2cFee(t.amount)) % 1000 === 0) : null;
-    if (pay2) { add.push({ ...pay2, c2c: true }); r += c2cFee(pay2.amount); }
-    // Typed by hand at another hour (same amount, same direction, within a day and a half): already there.
-    if (S.tx.some(t => !t.sms && !String(t.id).startsWith('nosms-') && t.amount === Math.abs(r) && (t.dir === 'in') === (r > 0) && Math.abs(new Date(t.ts) - t1) < 36 * 36e5)) continue;
-    const ts = new Date(t1.getTime() - 60e3), dir = r > 0 ? 'in' : 'out';
-    // The same amount came without an SMS before and was named (an automatic bill): offer that name, still for a tap.
-    const twin = S.tx.filter(t => !t.sms && t.status === 'ok' && t.dir === dir && t.amount === Math.abs(r) && t.desc && !t.feeOf).sort((a, b) => b.ts.localeCompare(a.ts))[0];
-    add.push({ id, ts: ts.toISOString(), dir, amount: Math.abs(r), desc: twin ? twin.desc : r > 0 ? 'واریز بی‌پیامک' : 'برداشت بی‌پیامک',
-      type: twin ? twin.type : r > 0 ? null : 'expense', cat: twin ? twin.cat : null, ctx: 'personal', cp: '', src: 'chain', status: 'pending', nosms: { from: P.k, to: C.k }, created: now });
-  }
-  if (add.length) {
-    for (const t of add) if (t.nosms) seen[t.id] = 1;
-    await putTx(add);
-    S.settings.chainSeen = seen; await saveSettings();
-  }
-}
-
-// App balance at the moment of the latest SMS minus the balance Blu printed. A gap equal to a
-// card-to-card fee of one payment since the SMS before is fixed on the spot (that payment was card-to-card).
-async function checkSmsBalance() {
-  const L = sync.smsList().filter(s => s.bal != null && s.date && s.time);
-  if (!L.length) return null;
-  const last = L[L.length - 1], at = new Date(smsTs(last).getTime() + 59e3);
-  if (S.settings.startDate && at.toISOString() < S.settings.startDate) return null;
-  let gap = Math.round((balanceAt(S.tx, S.settings, at) - last.bal) * 10) / 10;
-  if (gap > 0) {
-    const prev = L.length > 1 ? smsTs(L[L.length - 2]) : new Date(at - 864e5);
-    const pay = S.tx.find(t => t.dir === 'out' && !t.c2c && !t.feeOf && c2cFee(t.amount) === gap && new Date(t.ts) > prev && new Date(t.ts) <= at);
-    if (pay) { await putTx({ ...pay, c2c: true }); gap = 0; }
-  }
-  return gap ? { gap, at: `${last.date} ${last.time}`, bal: last.bal } : null;
 }
 
 // One-off (1405/08/13): Blu's statement to 12 Aban matches every record; only the fee of the
@@ -878,7 +846,7 @@ async function fixLateMehr() {
   await saveSettings();
 }
 
-function refresh() { const own = S.tx.filter(t => !isRound(t)); S.tpl = buildTemplates(own); S.words = buildWords(own); S.lifeDays = sync.lifeDays(); S.blocks = buildBlocks(own, S.lifeDays, templateKey); clearTimeout(moneyTimer); moneyTimer = setTimeout(publishMoney, 2000); }
+function refresh() { const own = S.tx.filter(t => !isRound(t) && !t.smsAuto); S.tpl = buildTemplates(own); S.words = buildWords(own); S.lifeDays = sync.lifeDays(); S.blocks = buildBlocks(own, S.lifeDays, templateKey); clearTimeout(moneyTimer); moneyTimer = setTimeout(publishMoney, 2000); }
 // This app's half of the shared monthly report with «زندگی من»: work income and living cost per month.
 let moneyTimer;
 function publishMoney() {
@@ -1111,7 +1079,7 @@ function odometer(el) {
 const isWide = () => window.innerWidth >= 820;
 
 function render() {
-  const n = pendingList().length + sync.lifeInbox().length + sync.coachInbox().length;
+  const n = pendingList().length + (S.smsReviews || []).length + sync.lifeInbox().length + sync.coachInbox().length;
   const entry = S.view === 'entry' || !S.settings.startDate;
   document.body.classList.toggle('no-tabs', entry);
   const tabs = [['dash', 'chart', 'خلاصه'], ['an', 'spark', 'تحلیل'], ['assets', 'coins', 'دارایی'], ['list', 'list', 'تراکنش‌ها'], ['settings', 'gear', 'تنظیمات']];
@@ -1397,28 +1365,19 @@ async function saveWhat(m) {
   if (S.linkPeriod && S.linkPeriod !== monthKey(ts)) tx.period = S.linkPeriod;
   S.linkPeriod = null;
   S.step = 'amount'; S.what = ''; S.amount = ''; S.part = null; S.c2c = null;
-  // Already here from a Blu SMS? Give that record its name instead of counting the money twice.
-  const twin = smsTwin(tx.dir, amount, ts);
-  if (twin) {
-    const { id, ts: _t, src, created, timeSet, ...what } = tx;
-    const done = { ...twin, ...what, smsAuto: false };
-    S.lastId = twin.id;
-    render();
-    await putTx(done);
-    return toast(`ثبت شد، ${tx.desc}؛ همان پیامک ساعت ${faDigits(hhmm(new Date(twin.ts)))}`, async () => { await putTx(twin); });
-  }
-  S.lastId = tx.id;
-  render();
-  await putTx(tx);
-  toast(`ثبت شد، ${tx.desc}${c2c ? ` و کارمزد ${fmt(c2cFee(amount))}` : ''}`, async () => { await delTx(tx.id); });
+  const finish = async () => {
+    S.lastId = tx.id; render(); await putTx(tx);
+    toast(`ثبت شد، ${tx.desc}${c2c ? ` و کارمزد ${fmt(c2cFee(amount))}` : ''}`, async () => { await delTx(tx.id); });
+  };
+  if (!offerManualSms(tx, finish)) await finish();
 }
 
 async function commitNew(tx) {
-  await putTx(tx);
-  S.amount = '';
-  S.dayBack = 0;
-  render();
-  toast(`ثبت شد، ${tx.desc}`, async () => { await delTx(tx.id); });
+  const finish = async () => {
+    await putTx(tx); S.amount = ''; S.dayBack = 0; render();
+    toast(`ثبت شد، ${tx.desc}`, async () => { await delTx(tx.id); });
+  };
+  if (!offerManualSms(tx, finish)) await finish();
 }
 
 async function useTemplate(key, amount, ts) {
@@ -1459,6 +1418,12 @@ function openTxSheet(init) {
     c2c: !!init.c2c, c2cSet: !!init.id, part: init.part || null, pkPick: init.part || null,
     buy: init.buy ? { ...init.buy } : { kind: buyKindOf(init) },
   };
+  if (init.status === 'pending' && init.smsObserved) { F.touched = false; if (!init.smsHint) F.type = null; }
+  if (init.status === 'pending' && init.smsHint) {
+    const h = init.smsHint;
+    Object.assign(F, { desc: h.desc || F.desc, cp: h.cp || '', type: h.type || F.type, cat: h.cat || null, ctx: h.ctx || 'personal', period: h.period || F.period, hintReason: h.reason });
+  }
+  if (init.smsObserved) { F.date = init.smsObserved.date.replaceAll('-', '/'); F.time = init.smsObserved.time; }
   F.initTs = init.ts || null; F.initDate = F.date; F.initTime = F.time;
   // Quietly prefill from the best matching pattern instead of showing suggestions.
   if (!F.id && F.amount) {
@@ -1478,6 +1443,7 @@ function txSheetHtml() {
     </div>
     <div id="f-ac"></div>
     <div id="f-pk">${F.dir === 'in' ? pkBoxHtml(F.desc, F.pkPick, F.amount, 'data-f="pk" data-v') : ''}</div>
+    ${F.hintReason ? `<p class="foot">پیشنهاد: ${esc(F.hintReason)}. در صورت تأیید ذخیره کن.</p>` : ''}
     <div id="f-type">${typeSeg()}</div>
     <div id="f-catbox">${catGrid()}</div>
     <div id="f-c2c">${c2cCell()}</div>
@@ -1621,6 +1587,7 @@ async function saveSheet() {
   if (!F.id && F.dir === 'in' && F.ctx === 'seenzhin') { closeSheet(); return seenzhinChoice(F.amount, ts); }
   const desc = F.desc.trim() || (F.type === 'expense' && F.cat ? CATEGORIES[F.cat].label : TYPES[F.type]?.label || 'بدون توضیح');
   const base = F.id ? S.tx.find(t => t.id === F.id) : { id: newId(), src: 'manual', created: new Date().toISOString() };
+  if (!base) return toast('ثبت تغییر کرده؛ دوباره باز کن');
   const tx = {
     ...base, ts: ts.toISOString(), dir: F.dir, amount: F.amount, desc, cp: F.cp || (F.type !== 'expense' ? desc : ''),
     type: F.type, cat: F.type === 'expense' ? F.cat : null, ctx: F.ctx,
@@ -1631,21 +1598,20 @@ async function saveSheet() {
   if (F.type === 'asset' && F.buy && F.buy.kind && (F.buy.qty || F.buy.rate)) { const q = F.buy.qty || F.amount / F.buy.rate; tx.buy = { kind: F.buy.kind, qty: q, rate: F.amount / q }; }
   else if (F.type === 'asset' && F.buy && F.buy.kind) tx.buy = { kind: F.buy.kind }; else delete tx.buy;
   delete tx.smsAuto;
-  if (!F.id) {
-    const twin = smsTwin(tx.dir, tx.amount, ts);
-    if (twin) Object.assign(tx, { id: twin.id, ts: twin.ts, src: twin.src, sms: twin.sms, created: twin.created, where: twin.where });
+  delete tx.smsHint;
+  // Do not change the observed cash amount or instant while categorizing it.
+  if (base.smsObserved) {
+    if (F.amount !== base.amount || F.dir !== base.dir || F.date !== F.initDate || F.time !== F.initTime) return toast('مبلغ، جهت و تاریخ پیامک بانکی را از مسیر تطبیق اصلاح کن');
+    tx.ts = base.ts;
   }
   if (F.date !== F.initDate || F.time !== F.initTime) tx.timeSet = true;
-  if (F.period && F.period !== monthKey(ts)) tx.period = F.period; else delete tx.period;
+  if (F.period && (base.smsObserved || F.period !== monthKey(ts))) tx.period = F.period; else delete tx.period;
   tx.status = !tx.type || (tx.type === 'expense' && !tx.cat) ? 'pending' : 'ok';
+  const editing = !!F.id;
   closeSheet();
-  const extra = tx.status === 'ok' ? await learnAndSpread(tx) : [];
-  if (F.id) {
-    await putTx([tx, ...extra]);
-    render();
-    toast('ذخیره شد');
-  } else if (tx.sms) {
-    await putTx(tx); render(); toast('ثبت شد؛ به پیامک بلو وصل شد');
+  if (editing) {
+    const extra = tx.status === 'ok' ? await learnAndSpread(tx) : [];
+    await putTx([tx, ...extra]); render(); toast('ذخیره شد');
   } else {
     await commitNew(tx);
   }
@@ -1655,13 +1621,8 @@ async function saveSheet() {
 async function learnAndSpread(tx) {
   if (!learnRule(S.rules, tx)) return [];
   await saveRules();
-  const out = [];
-  for (const t of S.tx) {
-    if (t.id === tx.id || t.status !== 'pending' || !t.bank || t.bank.party !== tx.bank.party || t.dir !== tx.dir) continue;
-    const c = classify({ ...t.bank, dir: t.dir, key: t.bank.key }, S.rules, 'new');
-    if (c.status === 'ok') out.push({ ...t, type: c.type, cat: c.type === 'expense' ? c.cat : null, ctx: c.ctx, cp: c.cp, desc: c.desc, status: 'ok' });
-  }
-  return out;
+  // A shared counterparty can represent several purposes. Keep other pending rows for review.
+  return [];
 }
 
 // ----- Sheet infra -----
@@ -1790,20 +1751,28 @@ async function receiveBill(id) {
     await sync.answerBill(id, 'existing'); render();
     return toast(`مبلغ ${b.period} در جدول Numbers همان ماه حساب شده است؛ دوباره ثبت نشد`);
   }
+  if (S.tx.some(t => t.life === id)) return billOptions(id);
   // The same deposit typed in by hand already? Link to it instead of counting it twice.
-  const near = S.tx.filter(t => t.dir === 'in' && t.type === 'income_work' && !t.life && !t.part && Math.abs(t.amount - billRest(b)) < 1000 && new Date(t.ts) >= new Date(b.from));
-  const same = near.find(t => namesMatch(t, b));
+  const near = S.tx.filter(t => t.dir === 'in' && !t.life && !t.part && !t.coach && Math.abs(t.amount - billRest(b)) < 0.05 && new Date(t.ts) >= new Date(b.from));
+  const named = near.filter(t => t.status === 'ok' && t.type === 'income_work' && !t.smsAuto && namesMatch(t, b));
+  const same = named.length === 1 && near.length === 1 ? named[0] : null;
   // Same amount under another name: let the user choose instead of linking silently.
   if (!same && near.length) return billOptions(id);
   if (same) {
-    await putTx({ ...same, life: id }); await sync.answerBill(id, 'existing', same.id); render();
+    await putTx({ ...same, life: id, period: monthKey(new Date(b.to)) }); await sync.answerBill(id, 'existing', same.id); render();
     return toast(`همان دریافت «${same.desc}» قبلاً ثبت شده بود؛ به آن وصل شد`);
   }
-  const tx = { id: newId(), ts: now.toISOString(), dir: 'in', amount: billRest(b), desc: billDesc(b), cp: b.name, type: 'income_work', cat: null,
+  await recordBill(b);
+}
+
+async function recordBill(b) {
+  const id = b.seriesId, now = new Date();
+  if (S.tx.some(t => t.life === id || t.id === 'life-receipt-' + id)) return toast('این دوره قبلاً ثبت شده؛ از سوابق بررسی کن');
+  if (!(billRest(b) > 0)) return toast('مانده این دوره صفر است');
+  const tx = { id: 'life-receipt-' + id, ts: now.toISOString(), dir: 'in', amount: billRest(b), desc: billDesc(b), cp: b.name, type: 'income_work', cat: null,
     ctx: 'coaching', src: 'life', life: id, created: now.toISOString(), status: 'ok' };
   // Money for sessions of an earlier month belongs to that month.
-  const pk = monthKey(new Date(b.to));
-  if (pk < monthKey(now)) tx.period = pk;
+  tx.period = monthKey(new Date(b.to));
   await putTx(tx);
   await sync.answerBill(id, 'tx', tx.id);
   render();
@@ -1815,16 +1784,18 @@ function billOptions(id) {
   const b = sync.lifeBill(id);
   if (!b) return;
   const from = new Date(b.from);
-  const same = S.tx.filter(t => t.dir === 'in' && !t.life && !t.part && Math.abs(t.amount - billRest(b)) < 1000 && new Date(t.ts) >= from)
+  const same = S.tx.filter(t => t.dir === 'in' && !t.life && !t.part && !t.coach && Math.abs(t.amount - billRest(b)) < 0.05 && new Date(t.ts) >= from)
     .sort((x, y) => (namesMatch(y, b) - namesMatch(x, b)) || y.ts.localeCompare(x.ts)).slice(0, 4);
   openSheet(`<div class="sheet-nav"><span></span><b>${esc(b.name)}</b><button class="link" data-close>بستن</button></div>
     <p class="foot" style="margin:0 4px 12px">${esc(billDesc(b))}، ${iso(fmt(billRest(b)))} تومان${b.got ? ` (از ${iso(fmt(b.total))}؛ بقیه رسیده)` : ''}</p>
     ${same.length ? `<div class="section-title" style="margin-top:0">همین دریافت قبلاً ثبت شده؟</div><div class="group">${same.map(t =>
       `<button class="cell" data-act="link" data-v="${esc(t.id)}"><span>${esc(t.desc)}<small> ، ${esc(dayLabel(new Date(t.ts)))}${namesMatch(t, b) ? '' : '، نام دیگری دارد'}</small></span><b>${iso(fmt(t.amount))}</b></button>`).join('')}</div>` : ''}
     <div class="group" style="margin-top:14px">
+      ${same.length && !S.tx.some(t => t.life === id) ? '<button class="cell" data-act="distinct"><span>این دریافت جداگانه است</span></button>' : ''}
       <button class="cell" data-act="elsewhere"><span>جای دیگری ثبت شده است</span></button>
       <button class="cell danger" data-act="skip">این طلب دریافت نمی‌شود</button></div>`, {
-    link: async v => { const t = S.tx.find(x => x.id === v); if (!t) return; await putTx({ ...t, life: id }); await sync.answerBill(id, 'existing', v); closeSheet(); render(); toast('به همان دریافت وصل شد'); },
+    link: async v => { const t = S.tx.find(x => x.id === v); if (!t || t.life || t.part || t.coach || t.dir !== 'in' || Math.abs(t.amount - billRest(b)) >= 0.05) return toast('ثبت تغییر کرده؛ دوباره بررسی کن'); const linked = { ...t, life: id, type: 'income_work', cat: null, ctx: 'coaching', cp: b.name, desc: billDesc(b), period: monthKey(new Date(b.to)), status: 'ok', smsAuto: false }; delete linked.smsHint; await putTx(linked); await sync.answerBill(id, 'existing', v); closeSheet(); render(); toast('به همان دریافت وصل شد'); },
+    distinct: async () => { closeSheet(); await recordBill(b); },
     elsewhere: async () => { await sync.answerBill(id, 'existing'); closeSheet(); render(); toast('در «زندگی من» پرداخت‌شده ثبت می‌شود'); },
     skip: async () => { await sync.answerBill(id, 'skip'); closeSheet(); render(); toast('کنار گذاشته شد'); },
   });
@@ -1836,6 +1807,7 @@ function viewList() {
   const pend = S.listFilter === 'pending';
   return `<div class="view">
     ${pageHead('تراکنش‌ها')}
+    ${smsReviewInbox()}
     ${coachInbox()}
     ${lifeInbox()}
     ${listBento()}
@@ -1888,7 +1860,7 @@ function itemHtml(t, withDay = false) {
   const time = (withDay ? dayLabel(d).replace(/^(امروز|دیروز)، /, '$1 ') + '، ' : '') + faDigits(String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'));
   return `<button class="cell tx ${t.id === S.lastId ? 'new' : ''}" data-act="edit" data-id="${t.id}">
     <i class="dot" style="background:${dotColor(t)}"></i>
-    <span class="tx-main"><span class="t1">${esc(t.desc)}</span><span class="t2">${t.status === 'pending' ? `<b class="warn">نیاز به بررسی</b>${t.nosms ? `، بانک بین ${faDigits(t.nosms.from.slice(11))} و ${faDigits(t.nosms.to.slice(11))} جابه‌جا کرد، پیامکش نیامد` : ''}` : esc(subtitle(t))}، ${time}${t.where ? `، ${esc(t.where)}` : ''}${t.smsAuto && t.status !== 'pending' ? '، حدس از پیامک' : ''}${roundNote(t)}</span></span>
+    <span class="tx-main"><span class="t1">${esc(t.desc)}</span><span class="t2">${t.status === 'pending' ? `<b class="warn">نیاز به بررسی</b>${t.smsHint?.desc ? `، پیشنهاد: ${esc(t.smsHint.desc)}` : ''}${t.nosms ? `، بانک بین ${faDigits(t.nosms.from.slice(11))} و ${faDigits(t.nosms.to.slice(11))} جابه‌جا کرد، پیامکش نیامد` : ''}` : esc(subtitle(t))}، ${time}${t.where ? `، ${esc(t.where)}` : ''}${t.smsAuto && t.status !== 'pending' ? '، حدس از پیامک' : ''}${roundNote(t)}</span></span>
     ${amountHtml(t)}</button>`;
 }
 
@@ -2960,7 +2932,7 @@ function viewDash() {
         <p class="b-note ticker" data-ticker>${liveLines(T, chk).map((m, i) => `<span class="${i ? '' : 'on'}">${m}</span>`).join('')}</p>
       </div>
     </section>
-    ${key === monthKey(new Date()) ? coachInbox() + lifeInbox() + mixInbox() : ''}
+    ${key === monthKey(new Date()) ? smsReviewInbox() + coachInbox() + lifeInbox() + mixInbox() : ''}
     ${key === monthKey(new Date()) ? goalsCard(T, key) : ''}
     ${key === monthKey(new Date()) ? challengeCard(T, key) : ''}
     ${liveStory(T, key)}
@@ -3542,11 +3514,11 @@ const SMS_URL = 'https://paclucymaqgellnlctbv.supabase.co/functions/v1/sms-in';
 const dropKey = () => LS('dropKey');
 // Shown only in Settings: the app's balance against the balance in the latest Blu SMS.
 function smsGapCell() {
-  const g = S.settings.smsGap;
-  if (!g) return '<div class="cell"><span>موجودی با بلو</span><span class="sec">یکی است</span></div>';
-  const [d, t] = g.at.split(' ');
-  return `<div class="cell col"><span class="li-txt"><b>موجودی اپ با بلو ${iso(fmt(Math.abs(g.gap)))} تومان فرق دارد</b>
-      <small>پیامک ${faDigits(d.slice(5).replace('-', '/'))}، ساعت ${faDigits(t)}: بلو ${iso(fmt(g.bal))}، اپ ${iso(fmt(g.bal + g.gap))}. ${g.gap > 0 ? 'اپ بیشتر است؛ احتمالاً یک برداشت ثبت نشده.' : 'اپ کمتر است؛ احتمالاً یک واریز ثبت نشده یا چیزی دو بار ثبت شده.'}</small></span></div>`;
+  const g = smsBalanceStatus(sync.smsList(), S.tx, S.settings);
+  if (!g || g.ambiguous || g.unavailable) return '<div class="cell"><span>موجودی با بلو</span><span class="sec">مانده پیامک قابل تطبیق نیست</span></div>';
+  const [d,t] = g.at.split(' ');
+  if (!g.gap) return `<div class="cell"><span>مانده در آخرین پیامک قابل تطبیق</span><span class="sec">${faDigits(d.slice(5).replace('-', '/'))}، ${faDigits(t)}: یکی است</span></div>`;
+  return `<div class="cell col"><span class="li-txt"><b>موجودی اپ با بلو ${iso(fmt(Math.abs(g.gap)))} تومان فرق دارد</b><small>پیامک ${faDigits(d.slice(5).replace('-', '/'))}، ساعت ${faDigits(t)}: بلو ${iso(fmt(g.bal))}، اپ ${iso(fmt(g.bal + g.gap))}. صورت‌حساب یا ثبت‌های مشابه را بررسی کن؛ تراکنش تخمینی ساخته نمی‌شود.</small></span></div>`;
 }
 function smsSection() {
   if (!canEdit()) return '';
@@ -3561,7 +3533,7 @@ function smsSection() {
       <button class="cell" data-act="sms-key"><span>کلید تازه</span><span class="sec">کلید قبلی از کار می‌افتد</span></button>`;
   return `<div class="section-title">پیامک بلو</div>
     <div class="group">${body}</div>
-    <p class="foot">هر پیامک بلو خودش ثبت می‌شود و موجودی با بلو چک می‌شود. از پیامک فقط مبلغ، نوع، موجودی و زمان نگه داشته می‌شود.</p>`;
+    <p class="foot">پیامک معتبر روی سرور دریافت می‌شود. گوشی پس از همگام‌سازی مبلغ واقعی را ثبت می‌کند؛ ثبت مشابه و علت پرداخت نیاز به بررسی دارد. اختلاف مانده فقط هشدار است، نه تراکنش ساختگی.</p>`;
 }
 async function newDropKey() {
   if (dropKey() && !confirm('کلید تازه ساخته شود؟ میانبر باید کلید تازه را بگیرد.')) return;
@@ -3585,6 +3557,7 @@ function smsGuide() {
       ${step(6, '<b>Add new field</b>، <b>Text</b>: کلید <b dir="ltr">k</b> و مقدار را بچسبان. <button class="chip" data-act="sms-copy" data-v="key">کپی کلید</button>')}
       ${step(7, 'دوباره <b>Add new field</b>، <b>Text</b>: کلید <b dir="ltr">t</b>. برای مقدار، از بالای کیبورد <b>Shortcut Input</b> را بزن. اگر پرسید، <b>Content</b> را انتخاب کن.')}
       ${step(8, '<b>Done</b>. از پیامک بعدی بلو، ثبت خودکار شروع می‌شود و این‌جا «آخرین پیامک» پر می‌شود.')}
+      <p class="foot">برای قطع اینترنت: ابتدا پیام را در صف محلی آیفون ذخیره کن؛ فقط پس از پاسخ accepted یا duplicate آن را از صف حذف کن. یک اتوماسیون زمانی جدا پیام‌های مانده را دوباره بفرستد. پیام نامفهوم را برای بررسی نگه دار.</p>
     </div>`, {});
 }
 
@@ -3713,17 +3686,64 @@ async function importBackupData(data) {
   return add.length;
 }
 
+let importingStatement = false;
 async function importXlsx(file) {
-  if (!window.XLSX) throw new Error('لحظه‌ای صبر کن و دوباره امتحان کن');
-  const wb = window.XLSX.read(await file.arrayBuffer(), { type: 'array' });
-  const rows = window.XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true });
-  const st = parseStatement(rows);
-  const newRows = st.rows.filter(r => r.ts >= (S.settings.startDate || ''));
-  const { linked, created } = importRows(newRows, S.tx, S.rules, 'new');
-  await putTx([...linked, ...created]);
-  S.settings.lastBankImport = new Date().toISOString();
-  await saveSettings();
-  return { linked: linked.length, created: created.length, pending: created.filter(t => t.status === 'pending').length };
+  if (importingStatement) throw Error('یک صورت‌حساب در حال بررسی است');
+  importingStatement = true;
+  try {
+    if (!window.XLSX) throw Error('لحظه‌ای صبر کن و دوباره امتحان کن');
+    if (!canEdit()) throw Error('ثبت صورت‌حساب فقط روی دستگاه قابل ویرایش انجام می‌شود');
+    if (file.size > 2 * 1024 * 1024) throw Error('فایل صورت‌حساب بزرگ است');
+    const wb = window.XLSX.read(await file.arrayBuffer(), { type: 'array' });
+    const rows = window.XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true });
+    const st = parseStatement(rows, { strict: true });
+    const statementCheck = checkStatementBalances(st.rows, st.opening);
+    if (statementCheck.mismatches.length) throw Error(
+      `صورت‌حساب ماندهٔ ناسازگار دارد؛ ردیف‌های فایل: ${statementCheck.mismatches.slice(0,12).map(faDigits).join('، ')}. هیچ تغییری ثبت نشد`);
+    const stored = await Promise.all([db.allTx(), db.get('settings'), db.get('rules')]);
+    const [records, settings, rules] = stored;
+    if (!settings?.startDate) throw Error('ابتدا تاریخ شروع دفتر را تنظیم کن');
+    const snapshot = JSON.stringify(stored.map(v=>v??null));
+    const newRows = st.rows.filter(r => r.ts >= settings.startDate);
+    const plan = planStatementImport(newRows, records, rules || {});
+    if (plan.blocked.length) throw Error(
+      `ثبت انجام نشد؛ ردیف‌های فایل ${plan.blocked.slice(0,12).map(faDigits).join('، ')} به تطبیق دستی نیاز دارند`);
+    const { linked, created, skipped, reviewLinks } = plan;
+    if (!created.length && !linked.length) return { skipped, linked: 0, created: 0, pending: 0 };
+    if (reviewLinks.length > 12) throw Error('تطبیق زمانیِ بیش از ۱۲ ردیف نیازمند مرور است. لطفاً صورت‌حساب بازهٔ کوتاه‌تری را وارد کن');
+    const incoming = created.filter(t=>t.dir==='in').reduce((a,t)=>a+Math.round(t.amount*10),0)/10;
+    const outgoing = created.filter(t=>t.dir==='out').reduce((a,t)=>a+Math.round(t.amount*10),0)/10;
+    const pending = created.filter(t=>t.status==='pending').length;
+    const categories = new Map();
+    for (const t of created) {
+      const label = CATEGORIES[t.cat]?.label || TYPES[t.type]?.label || 'نیازمند بررسی';
+      categories.set(label,(categories.get(label)||0)+1);
+    }
+    const exactMoney = n => fmt(Math.trunc(n)) + (Math.round(Math.abs(n*10)) % 10 ? '٫'+faDigits(Math.round(Math.abs(n*10)) % 10) : '');
+    if (!confirm([
+      'پیش‌نمایش صورت‌حساب بلو',
+      `تراکنش تازه: ${faDigits(created.length)}، پیوند به ثبت موجود: ${faDigits(linked.length)}`,
+      `ورودی تازه: ${exactMoney(incoming)} تومان، خروجی تازه: ${exactMoney(outgoing)} تومان`,
+      `تکراری: ${faDigits(skipped)}، پیش از شروع دفتر: ${faDigits(st.rows.length-newRows.length)}، نیازمند دسته‌بندی: ${faDigits(pending)}`,
+      statementCheck.verified ? 'مانده‌های صورت‌حساب با ماندهٔ آغازین سازگارند' : 'ماندهٔ آغازین در فایل نیست؛ تطبیق زنجیره تأیید نشده',
+      [...categories].map(([label,count])=>`${label} ${faDigits(count)}`).join('، '),
+      ...(reviewLinks.length ? ['پیوندهای نیازمند بررسی (هیچ مبلغ یا دسته‌ای تغییر نمی‌کند):', ...reviewLinks.map(({row,tx,bank}) =>
+        `ردیف ${faDigits(row)}: ${tx.desc||'بدون توضیح'}، ${exactMoney(tx.amount)} تومان؛ ثبت ${formatJalali(new Date(tx.ts))} ${hhmm(new Date(tx.ts))} / بانک ${formatJalali(new Date(bank.ts))} ${hhmm(new Date(bank.ts))}`)] : []),
+      'همهٔ این پیوندها و ثبت‌های جدید تأیید می‌شوند؟',
+    ].filter(Boolean).join('\n'))) return { cancelled: true };
+    await Promise.all(created.map(async t => { t.id = await bankId(t.bank.key); }));
+    const ids = new Set(records.map(t=>t.id));
+    if (created.some(t=>ids.has(t.id))) throw Error('شناسهٔ یک ثبت جدید از قبل وجود دارد؛ دوباره بررسی کن');
+    const now = new Date().toISOString();
+    const writes = [...linked,...created].map(t=>({...t,updated:now}));
+    await db.commitStatement(snapshot, writes, {...settings,lastBankImport:now});
+    // Read committed data; unlike putTx, imports never synthesize companion fees or change settlements.
+    [S.tx,S.settings,S.rules] = await Promise.all([db.allTx(),db.get('settings'),db.get('rules')]);
+    S.rules ||= {};
+    refresh();
+    render();
+    return { skipped, linked: linked.length, created: created.length, pending };
+  } finally { importingStatement = false; }
 }
 
 // ---------- events ----------
@@ -3848,6 +3868,7 @@ document.addEventListener('click', async e => {
     else if (a === 'sync-copy') { await copyText(sync.state.key); toast('کد کپی شد'); }
     else if (a === 'sync-now') { await sync.run(); render(); }
     else if (a === 'refresh') refreshAll(b);
+    else if (a === 'sms-review') reviewSms(b.dataset.v);
     else if (a === 'sms-key') await newDropKey();
     else if (a === 'sms-guide') smsGuide();
     else if (a === 'sms-copy') { const v = b.dataset.v === 'url' ? SMS_URL : dropKey(); if (v) { await copyText(v); toast(b.dataset.v === 'url' ? 'نشانی کپی شد' : 'کلید کپی شد'); } }
@@ -3885,6 +3906,7 @@ document.addEventListener('change', async e => {
       toast(n ? `${faDigits(n)} مورد وارد شد` : S.history ? 'خلاصهٔ ماه‌های قبل وارد شد' : 'چیز جدیدی نبود');
     } else if (e.target.id === 'file-xlsx') {
       const r = await importXlsx(f);
+      if (r.cancelled) { e.target.value = ''; return; }
       if (r.pending) { S.view = 'list'; S.listFilter = 'pending'; }
       render();
       toast(r.created || r.linked ? `${faDigits(r.linked + r.created)} ردیف بانک بررسی شد` : 'مورد جدیدی نبود');

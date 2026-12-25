@@ -48,7 +48,7 @@ export function summarize(txs) {
 function add(o, k, v) { o[k] = (o[k] || 0) + v; }
 
 // The month a transaction counts toward: its own «period» (e.g. a late client payment for last month) or its date.
-export const txMonth = t => t.period || monthKey(new Date(t.ts));
+export const txMonth = t => t.period || (/^\d{4}-\d{2}-\d{2}$/.test(t.smsObserved?.date || '') ? t.smsObserved.date.slice(0,7) : monthKey(new Date(t.ts)));
 
 export function monthSummary(txs, key) {
   return summarize(txs.filter(t => txMonth(t) === key));
