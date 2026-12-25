@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { smsTimestamp, validSms, planSmsIntake, smsBalanceStatus, latestSmsCheckpoint, manualSmsCandidates, rial } from '../js/sms-intake.js';
+import { smsTimestamp, validSms, smsEvidence, bankSmsClassification, planSmsIntake, smsBalanceStatus, latestSmsCheckpoint, manualSmsCandidates, rial } from '../js/sms-intake.js';
 
 const sms = (id, patch={}) => ({id,dir:'out',amount:4200,bal:95800,date:'1405-07-04',time:'08:15',...patch});
 const tx = (id, patch={}) => ({id,dir:'out',amount:4200,ts:smsTimestamp(sms('x')).toISOString(),status:'ok',src:'manual',...patch});
@@ -78,4 +78,15 @@ test('cash month follows Tehran SMS day unless an explicit earned period is pres
   const a=tx('x',{ts:'2026-09-22T21:00:00Z',smsObserved:{date:'1405-07-01'}});
   assert.equal(txMonth(a),'1405-07');
   assert.equal(txMonth({...a,period:'1405-06'}),'1405-06');
+});
+
+test('explicit bank settlement is classified separately from guessed spending', () => {
+  const a = sms('loan',{bankIntent:'loan_pay'});
+  assert.equal(bankSmsClassification(a).type,'loan_pay');
+  assert.equal(bankSmsClassification(a).status,'ok');
+  assert.equal(smsEvidence(a).bankIntent,'loan_pay');
+  assert.equal(bankSmsClassification(sms('ordinary')),null);
+  assert.equal(validSms(sms('bad',{bankIntent:'loan_pay',dir:'in'})),false);
+  assert.equal(validSms(sms('bad',{bankIntent:'unknown'})),false);
+  assert.equal(planSmsIntake([a],[tx('bank',{type:'loan_pay',bank:{key:'synthetic',balance:a.bal}})]).actions[0].kind,'link');
 });
