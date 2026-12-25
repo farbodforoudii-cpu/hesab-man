@@ -2,7 +2,7 @@
 // The fingerprint format intentionally matches the deployed function for valid inputs.
 const normalize = text => text.replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
   .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
-  .replace(/[٬،]/g, ',').replace(/[\u200c-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+  .replace(/(?<=\d)[٬،](?=\d)/g, ',').replace(/[٬،]/g, ' ').replace(/[\u200c-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
   .replace(/\u00a0/g, ' ').replace(/：/g, ':');
 
 const decimal = (str, signed = false) => {
@@ -41,7 +41,8 @@ export function parse(text) {
     if (bal === null) return null;
     remainder = t.slice(0, start) + ' ' + t.slice(start + b[0].length);
   }
-  const incoming = /واریز/.test(remainder), outgoing = /برداشت/.test(remainder);
+  const incoming = /واریز|به\s+حساب(?:\s+شما)?\s+نشست/.test(remainder);
+  const outgoing = /برداشت|از\s+حساب(?:\s+شما)?\s+(?:پرید|کسر\s+شد)/.test(remainder);
   if (incoming === outgoing) return null; // neither or both
   const amounts = [...remainder.matchAll(/(?<![\d,.+\-])([+-]?\d[\d,]*)\s*ریال(?![\p{L}])/gu)];
   if (amounts.length !== 1) return null;
@@ -53,7 +54,8 @@ export function parse(text) {
   if (dates.length !== 1 || times.length !== 1) return null;
   const [,y,m,d] = dates[0], [,h,mi,se] = times[0];
   if (+d < 1 || +d > monthLength(+y, +m) || +h > 23 || +mi > 59 || (se != null && +se > 59)) return null;
-  return { dir: incoming ? 'in' : 'out', amount, bal, date: y+'-'+two(+m)+'-'+two(+d), time: two(+h)+':'+two(+mi) };
+  return { dir: incoming ? 'in' : 'out', amount, bal, date: y+'-'+two(+m)+'-'+two(+d), time: two(+h)+':'+two(+mi),
+    ...(!incoming && /بابت\s+تسویه\s+وام\s+نقدی\s+بلو/.test(remainder) ? { bankIntent: 'loan_pay' } : {}) };
 }
 
 export async function hex(value) {
