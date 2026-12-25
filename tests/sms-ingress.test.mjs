@@ -105,3 +105,30 @@ test('database error is retryable without exposing secrets or raw data', async (
  const r = await handler(request({k:key,t:synthetic}));
  assert.equal(r.status,503); assert.deepEqual(await r.json(),{ok:false,error:'temporarily unavailable'});
 });
+
+const loanMessage = 'بلو\nکاربر عزیز،12,340,500 ریال بابت تسویه وام نقدی بلو، از حساب شما پرید.\nموجودی: 45,678,901\nریال\n۰۹:۲۴\n۱۴۰۵.۱۰.۰۵';
+test('Blu loan settlement without withdrawal heading, multiline balance and adjacent Persian comma', () => {
+  assert.deepEqual(parse(loanMessage), {dir:'out',amount:1234050,bal:4567890.1,date:'1405-10-05',time:'09:24',bankIntent:'loan_pay'});
+});
+test('Blu normal withdrawal and semantic debit without heading', () => {
+  const ordinary = 'بلو\nبرداشت پول\nکاربر عزیز،\n1,234,560 ریال از حساب شما پرید.\nموجودی: 9,876,540\nریال\n۱۳:۱۳\n۱۴۰۵.۱۰.۰۵';
+  const expected = {dir:'out',amount:123456,bal:987654,date:'1405-10-05',time:'13:13'};
+  assert.deepEqual(parse(ordinary),expected);
+  assert.deepEqual(parse(ordinary.replace('برداشت پول\n','')),expected);
+});
+test('ambiguous direction and failed settlement are rejected', () => {
+  assert.equal(parse(loanMessage.replace('بابت','واریز بابت')),null);
+  assert.equal(parse(loanMessage+'\nانجام نشد'),null);
+});
+test('bank intent is safe metadata, replay cannot duplicate movement', async () => {
+  const {handler,records} = setup();
+  const first = await handler(request({k:key,t:loanMessage}));
+  assert.equal((await first.json()).status,'accepted');
+  const second = await handler(request({k:key,t:loanMessage}));
+  assert.equal((await second.json()).status,'duplicate');
+  assert.equal(records.size,1);
+  const rec = [...records.values()][0];
+  assert.equal(rec.value.bankIntent,'loan_pay');
+  assert.ok(!JSON.stringify(rec).includes('کاربر عزیز'));
+  assert.equal(await fingerprint(parse(loanMessage)),await fingerprint({...parse(loanMessage),bankIntent:undefined}));
+});
