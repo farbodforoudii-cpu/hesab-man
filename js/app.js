@@ -1,5 +1,5 @@
 import { db, requestPersistence } from './db.js';
-import { smsTimestamp, smsEvidence, planSmsIntake, manualSmsCandidates, smsBalanceStatus } from './sms-intake.js';
+import { smsTimestamp, smsEvidence, bankSmsClassification, planSmsIntake, manualSmsCandidates, smsBalanceStatus } from './sms-intake.js';
 import { sync } from './sync.js';
 import { TYPES, MAIN_TYPES, typesFor, CATEGORIES, PICKABLE_CATS, inferFromText, newId } from './model.js';
 import { buildTemplates, suggest, complete, bestTemplateForText, templateKey } from './suggest.js';
@@ -696,9 +696,10 @@ function smsGuess(s, ts) {
 
 
 function observedSms(s) {
-  const hint = smsGuess(s, smsTs(s));
+  const explicit = bankSmsClassification(s);
+  const hint = explicit ? null : smsGuess(s, smsTs(s));
   return { id: 'sms-' + s.id, ts: smsTs(s).toISOString(), amount: s.amount, dir: s.dir,
-    desc: s.dir === 'out' ? 'برداشت بلو' : 'واریز بلو', type: null, cat: null, ctx: 'personal', cp: '', status: 'pending',
+    desc: s.dir === 'out' ? 'برداشت بلو' : 'واریز بلو', type: null, cat: null, ctx: 'personal', cp: '', status: 'pending', ...explicit,
     src: 'sms', sms: s.id, smsObserved: smsEvidence(s), smsAuto: true, ...(hint ? { smsHint: hint } : {}), created: new Date().toISOString() };
 }
 function linkedSms(t, s) {
@@ -3556,6 +3557,7 @@ function smsGuide() {
       ${step(6, '<b>Add new field</b>، <b>Text</b>: کلید <b dir="ltr">k</b> و مقدار را بچسبان. <button class="chip" data-act="sms-copy" data-v="key">کپی کلید</button>')}
       ${step(7, 'دوباره <b>Add new field</b>، <b>Text</b>: کلید <b dir="ltr">t</b>. برای مقدار، از بالای کیبورد <b>Shortcut Input</b> را بزن. اگر پرسید، <b>Content</b> را انتخاب کن.')}
       ${step(8, '<b>Done</b>. از پیامک بعدی بلو، ثبت خودکار شروع می‌شود و این‌جا «آخرین پیامک» پر می‌شود.')}
+      <p class="foot">برای قطع اینترنت: ابتدا پیام را در صف محلی آیفون ذخیره کن؛ فقط پس از پاسخ accepted یا duplicate آن را از صف حذف کن. یک اتوماسیون زمانی جدا پیام‌های مانده را دوباره بفرستد. پیام نامفهوم را برای بررسی نگه دار.</p>
     </div>`, {});
 }
 
