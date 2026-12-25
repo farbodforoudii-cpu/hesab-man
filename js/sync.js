@@ -204,6 +204,11 @@ export const sync = {
     set({ status: state.key ? 'idle' : 'off' });
     addEventListener('online', () => sync.run());
     document.addEventListener('visibilitychange', () => { if (!document.hidden) sync.run(); });
+    // While the PWA is open, pull the Shortcut inbox without interrupting an active form.
+    if (!sync.pollTimer) sync.pollTimer = setInterval(() => {
+      const focused = document.activeElement?.matches('input,textarea,select,[contenteditable=true]');
+      if (state.key && navigator.onLine && !document.hidden && !focused && !document.querySelector('.sheet')) sync.run();
+    }, 30_000);
   },
 
   // First device: make a new code and a space for it on the server.
