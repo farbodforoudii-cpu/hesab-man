@@ -15,11 +15,18 @@ export function smsTimestamp(s) {
 }
 
 export function validSms(s) {
-  return !!s && typeof s.id === 'string' && /^[\w-]{1,128}$/.test(s.id) && ['in','out'].includes(s.dir) && rial(s.amount) > 0 && (s.bal == null || rial(s.bal) !== null) && !!smsTimestamp(s);
+  return !!s && typeof s.id === 'string' && /^[\w-]{1,128}$/.test(s.id) && ['in','out'].includes(s.dir) && rial(s.amount) > 0 && (s.bal == null || rial(s.bal) !== null) && (s.bankIntent == null || (s.bankIntent === 'loan_pay' && s.dir === 'out')) && !!smsTimestamp(s);
 }
 
 export function smsEvidence(s) {
-  return { id: s.id, dir: s.dir, amount: s.amount, bal: s.bal ?? null, date: s.date, time: s.time, ts: smsTimestamp(s).toISOString() };
+  return { id: s.id, dir: s.dir, amount: s.amount, bal: s.bal ?? null, date: s.date, time: s.time, ts: smsTimestamp(s).toISOString(), ...(s.bankIntent === 'loan_pay' && s.dir === 'out' ? { bankIntent: 'loan_pay' } : {}) };
+}
+
+// Only explicit bank wording, never a guess, can assign the loan classification.
+export function bankSmsClassification(s) {
+  return validSms(s) && s.bankIntent === 'loan_pay'
+    ? { desc: 'تسویه وام نقدی بلو', type: 'loan_pay', cat: null, ctx: 'personal', cp: 'بلو', status: 'ok' }
+    : null;
 }
 
 function amountMatches(t, s) { return t.dir === s.dir && rial(t.amount) === rial(s.amount); }
