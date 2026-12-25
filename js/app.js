@@ -3,7 +3,7 @@ import { sync } from './sync.js';
 import { TYPES, MAIN_TYPES, typesFor, CATEGORIES, PICKABLE_CATS, inferFromText, newId } from './model.js';
 import { buildTemplates, suggest, complete, bestTemplateForText, templateKey } from './suggest.js';
 import { blockAt, blockKey, blockLabel, buildBlocks, blockShare, buildWords, catFromWords, usuallyC2c, c2cFee, sameText, mixedDescs, descKey, PARTS, PART_HOUR } from './learn.js';
-import { parseStatement, importRows, learnRule, classify } from './bank.js';
+import { bankId, parseStatement, checkStatementBalances, planStatementImport, learnRule, classify } from './bank.js';
 import { monthSummary, balanceAt, bankCheck, balances, txMonth } from './stats.js';
 import { toJalali, fromJalali, monthKey, monthLabel, shiftMonth, monthRange, monthLength, formatJalali, dayLabel, faDigits, MONTHS } from './jalali.js';
 import { fmt, fmtShort, iso, tomanWords, esc, norm } from './format.js';
@@ -3713,17 +3713,64 @@ async function importBackupData(data) {
   return add.length;
 }
 
+let importingStatement = false;
 async function importXlsx(file) {
-  if (!window.XLSX) throw new Error('لحظه‌ای صبر کن و دوباره امتحان کن');
-  const wb = window.XLSX.read(await file.arrayBuffer(), { type: 'array' });
-  const rows = window.XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true });
-  const st = parseStatement(rows);
-  const newRows = st.rows.filter(r => r.ts >= (S.settings.startDate || ''));
-  const { linked, created } = importRows(newRows, S.tx, S.rules, 'new');
-  await putTx([...linked, ...created]);
-  S.settings.lastBankImport = new Date().toISOString();
-  await saveSettings();
-  return { linked: linked.length, created: created.length, pending: created.filter(t => t.status === 'pending').length };
+  if (importingStatement) throw Error('یک صورت‌حساب در حال بررسی است');
+  importingStatement = true;
+  try {
+    if (!window.XLSX) throw Error('لحظه‌ای صبر کن و دوباره امتحان کن');
+    if (!canEdit()) throw Error('ثبت صورت‌حساب فقط روی دستگاه قابل ویرایش انجام می‌شود');
+    if (file.size > 2 * 1024 * 1024) throw Error('فایل صورت‌حساب بزرگ است');
+    const wb = window.XLSX.read(await file.arrayBuffer(), { type: 'array' });
+    const rows = window.XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true });
+    const st = parseStatement(rows, { strict: true });
+    const statementCheck = checkStatementBalances(st.rows, st.opening);
+    if (statementCheck.mismatches.length) throw Error(
+      `صورت‌حساب ماندهٔ ناسازگار دارد؛ ردیف‌های فایل: ${statementCheck.mismatches.slice(0,12).map(faDigits).join('، ')}. هیچ تغییری ثبت نشد`);
+    const stored = await Promise.all([db.allTx(), db.get('settings'), db.get('rules')]);
+    const [records, settings, rules] = stored;
+    if (!settings?.startDate) throw Error('ابتدا تاریخ شروع دفتر را تنظیم کن');
+    const snapshot = JSON.stringify(stored.map(v=>v??null));
+    const newRows = st.rows.filter(r => r.ts >= settings.startDate);
+    const plan = planStatementImport(newRows, records, rules || {});
+    if (plan.blocked.length) throw Error(
+      `ثبت انجام نشد؛ ردیف‌های فایل ${plan.blocked.slice(0,12).map(faDigits).join('، ')} به تطبیق دستی نیاز دارند`);
+    const { linked, created, skipped, reviewLinks } = plan;
+    if (!created.length && !linked.length) return { skipped, linked: 0, created: 0, pending: 0 };
+    if (reviewLinks.length > 12) throw Error('تطبیق زمانیِ بیش از ۱۲ ردیف نیازمند مرور است. لطفاً صورت‌حساب بازهٔ کوتاه‌تری را وارد کن');
+    const incoming = created.filter(t=>t.dir==='in').reduce((a,t)=>a+Math.round(t.amount*10),0)/10;
+    const outgoing = created.filter(t=>t.dir==='out').reduce((a,t)=>a+Math.round(t.amount*10),0)/10;
+    const pending = created.filter(t=>t.status==='pending').length;
+    const categories = new Map();
+    for (const t of created) {
+      const label = CATEGORIES[t.cat]?.label || TYPES[t.type]?.label || 'نیازمند بررسی';
+      categories.set(label,(categories.get(label)||0)+1);
+    }
+    const exactMoney = n => fmt(Math.trunc(n)) + (Math.round(Math.abs(n*10)) % 10 ? '٫'+faDigits(Math.round(Math.abs(n*10)) % 10) : '');
+    if (!confirm([
+      'پیش‌نمایش صورت‌حساب بلو',
+      `تراکنش تازه: ${faDigits(created.length)}، پیوند به ثبت موجود: ${faDigits(linked.length)}`,
+      `ورودی تازه: ${exactMoney(incoming)} تومان، خروجی تازه: ${exactMoney(outgoing)} تومان`,
+      `تکراری: ${faDigits(skipped)}، پیش از شروع دفتر: ${faDigits(st.rows.length-newRows.length)}، نیازمند دسته‌بندی: ${faDigits(pending)}`,
+      statementCheck.verified ? 'مانده‌های صورت‌حساب با ماندهٔ آغازین سازگارند' : 'ماندهٔ آغازین در فایل نیست؛ تطبیق زنجیره تأیید نشده',
+      [...categories].map(([label,count])=>`${label} ${faDigits(count)}`).join('، '),
+      ...(reviewLinks.length ? ['پیوندهای نیازمند بررسی (هیچ مبلغ یا دسته‌ای تغییر نمی‌کند):', ...reviewLinks.map(({row,tx,bank}) =>
+        `ردیف ${faDigits(row)}: ${tx.desc||'بدون توضیح'}، ${exactMoney(tx.amount)} تومان؛ ثبت ${formatJalali(new Date(tx.ts))} ${hhmm(new Date(tx.ts))} / بانک ${formatJalali(new Date(bank.ts))} ${hhmm(new Date(bank.ts))}`)] : []),
+      'همهٔ این پیوندها و ثبت‌های جدید تأیید می‌شوند؟',
+    ].filter(Boolean).join('\n'))) return { cancelled: true };
+    await Promise.all(created.map(async t => { t.id = await bankId(t.bank.key); }));
+    const ids = new Set(records.map(t=>t.id));
+    if (created.some(t=>ids.has(t.id))) throw Error('شناسهٔ یک ثبت جدید از قبل وجود دارد؛ دوباره بررسی کن');
+    const now = new Date().toISOString();
+    const writes = [...linked,...created].map(t=>({...t,updated:now}));
+    await db.commitStatement(snapshot, writes, {...settings,lastBankImport:now});
+    // Read committed data; unlike putTx, imports never synthesize companion fees or change settlements.
+    [S.tx,S.settings,S.rules] = await Promise.all([db.allTx(),db.get('settings'),db.get('rules')]);
+    S.rules ||= {};
+    refresh();
+    render();
+    return { skipped, linked: linked.length, created: created.length, pending };
+  } finally { importingStatement = false; }
 }
 
 // ---------- events ----------
@@ -3885,6 +3932,7 @@ document.addEventListener('change', async e => {
       toast(n ? `${faDigits(n)} مورد وارد شد` : S.history ? 'خلاصهٔ ماه‌های قبل وارد شد' : 'چیز جدیدی نبود');
     } else if (e.target.id === 'file-xlsx') {
       const r = await importXlsx(f);
+      if (r.cancelled) { e.target.value = ''; return; }
       if (r.pending) { S.view = 'list'; S.listFilter = 'pending'; }
       render();
       toast(r.created || r.linked ? `${faDigits(r.linked + r.created)} ردیف بانک بررسی شد` : 'مورد جدیدی نبود');
