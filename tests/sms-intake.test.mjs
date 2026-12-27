@@ -90,3 +90,10 @@ test('explicit bank settlement is classified separately from guessed spending', 
   assert.equal(validSms(sms('bad',{bankIntent:'unknown'})),false);
   assert.equal(planSmsIntake([a],[tx('bank',{type:'loan_pay',bank:{key:'synthetic',balance:a.bal}})]).actions[0].kind,'link');
 });
+
+test('fractional toman manually rounded nearby requires review and never makes a duplicate',()=>{
+  const a=sms('fraction',{amount:4200.5});
+  const t=tx('manual-rounded',{amount:4200,ts:new Date(+smsTimestamp(a)+11*60000).toISOString()});
+  assert.equal(planSmsIntake([a],[t]).actions[0].kind,'review');
+  assert.equal(planSmsIntake([a],[{...t,ts:new Date(+smsTimestamp(a)+31*60000).toISOString()}]).actions[0].kind,'new');
+});
