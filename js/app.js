@@ -754,7 +754,7 @@ async function absorbSmsOnce() {
 function smsReviewInbox() {
   const L = S.smsReviews || [];
   if (!L.length) return '';
-  return `<div class="section-title">تطبیق پیامک بلو</div><div class="group life-inbox">${L.map(a => `<button class="cell" data-act="sms-review" data-v="${esc(a.sms.id)}"><span class="li-txt"><b>${a.sms.dir === 'in' ? 'واریز' : 'برداشت'} ${fmt(a.sms.amount)}</b><small>${faDigits(a.sms.date)}، ${faDigits(a.sms.time)}؛ ${faDigits(a.candidates.length)} ثبت مشابه</small></span><span class="sec">بررسی</span></button>`).join('')}</div><p class="foot">برای جلوگیری از ثبت دو بار، این پیامک هنوز به دفتر اضافه نشده است.</p>`;
+  return `<div class="section-title">ثبت‌های بانکی مشابه</div><div class="group life-inbox">${L.map(a => `<button class="cell" data-act="sms-review" data-v="${esc(a.sms.id)}"><span class="li-txt"><b>${a.sms.dir === 'in' ? 'واریز' : 'برداشت'} ${fmt(a.sms.amount)}</b><small>${faDigits(a.sms.date)}، ${faDigits(a.sms.time)}؛ ${faDigits(a.candidates.length)} ثبت مشابه</small></span><span class="sec">بررسی</span></button>`).join('')}</div>`;
 }
 function reviewSms(id) {
   if (!canEdit() || isTablet()) return toast('تطبیق پیامک را روی گوشی انجام بده');
@@ -1083,7 +1083,7 @@ function odometer(el) {
 const isWide = () => window.innerWidth >= 820;
 
 function render() {
-  const n = pendingList().length + (S.smsReviews || []).length + sync.lifeInbox().length + sync.coachInbox().length;
+  const n = pendingList().length + sync.lifeInbox().length + sync.coachInbox().length;
   const entry = S.view === 'entry' || !S.settings.startDate;
   document.body.classList.toggle('no-tabs', entry);
   const tabs = [['dash', 'chart', 'خلاصه'], ['an', 'spark', 'تحلیل'], ['assets', 'coins', 'دارایی'], ['list', 'list', 'تراکنش‌ها'], ['settings', 'gear', 'تنظیمات']];
@@ -1811,7 +1811,6 @@ function viewList() {
   const pend = S.listFilter === 'pending';
   return `<div class="view">
     ${pageHead('تراکنش‌ها')}
-    ${smsReviewInbox()}
     ${coachInbox()}
     ${lifeInbox()}
     ${listBento()}
@@ -1832,7 +1831,7 @@ function listBento() {
     if (d >= day0) today += t.amount;
     if (d >= week0) week += t.amount;
   }
-  const n = pendingList().length + (S.smsReviews || []).length;
+  const n = pendingList().length;
   return `<section class="mini-bento">
     <div class="mb-tile dark"><div class="stripes"></div><p class="b-label">خرج امروز</p><p class="mb-num">${fmtShort(today)}</p></div>
     <div class="mb-tile"><p class="b-label">۷ روز اخیر</p><p class="mb-num">${fmtShort(week)}</p></div>
@@ -2936,7 +2935,7 @@ function viewDash() {
         <p class="b-note ticker" data-ticker>${liveLines(T, chk).map((m, i) => `<span class="${i ? '' : 'on'}">${m}</span>`).join('')}</p>
       </div>
     </section>
-    ${key === monthKey(new Date()) ? smsReviewInbox() + coachInbox() + lifeInbox() + mixInbox() : ''}
+    ${key === monthKey(new Date()) ? coachInbox() + lifeInbox() + mixInbox() : ''}
     ${key === monthKey(new Date()) ? goalsCard(T, key) : ''}
     ${key === monthKey(new Date()) ? challengeCard(T, key) : ''}
     ${liveStory(T, key)}
@@ -3574,6 +3573,7 @@ function viewSettings() {
     ${pageHead('تنظیمات')}
     ${syncSection()}
     ${smsSection()}
+    ${smsReviewInbox()}
     <div class="section-title">پشتیبان</div>
     <div class="group">
 ${canEdit() ? `      <button class="cell" data-act="export"><span class="tint">ذخیرهٔ پشتیبان</span><span class="sec ${stale ? 'red' : ''}">${esc(last)}</span></button>` : ''}
