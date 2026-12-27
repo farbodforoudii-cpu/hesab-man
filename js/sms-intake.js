@@ -31,8 +31,15 @@ export function bankSmsClassification(s) {
 
 function amountMatches(t, s) { return t.dir === s.dir && rial(t.amount) === rial(s.amount); }
 function distance(t, s) { return Math.abs(Date.parse(t.ts) - +smsTimestamp(s)); }
+// Manual entries previously rounded a fractional toman. Never book a second
+// transaction merely because of that rounding; the owner can link bank evidence.
+function roundedManualMatch(t, s) {
+  const a = rial(t.amount), b = rial(s.amount);
+  return t.src === 'manual' && t.dir === s.dir && !t.bank && a !== null && b !== null &&
+    Math.abs(a-b) > 0 && Math.abs(a-b) < 10 && distance(t,s) <= 30*MIN;
+}
 function candidatesFor(s, txs) {
-  return txs.filter(t => t && !t.sms && t.id !== `sms-${s.id}` && t.src !== 'roundup' && t.status !== 'void' && amountMatches(t, s) && distance(t, s) <= WINDOW
+  return txs.filter(t => t && !t.sms && t.id !== `sms-${s.id}` && t.src !== 'roundup' && t.status !== 'void' && (amountMatches(t, s) || roundedManualMatch(t,s)) && distance(t, s) <= WINDOW
     // Different observed balances at different moments distinguish real equal-amount bank movements.
     && !(s.bal != null && t.bank?.balance != null && rial(t.bank.balance) !== rial(s.bal) && distance(t, s) > 5 * MIN));
 }
