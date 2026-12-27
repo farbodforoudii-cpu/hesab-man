@@ -70,7 +70,7 @@ async function pull() {
     const rows = await rpc('eco_pull', { p_key: state.key, p_app: APP, p_after: state.cursor, p_limit: 500 });
     const putTx = [], delTx = [];
     for (const { data: d } of rows) {
-      if (meta.at[d.id] && meta.at[d.id] >= d.updatedAt) continue;
+      if (meta.at[d.id] && meta.at[d.id] >= d.updatedAt && !(d.kind === 'sms' && !d.deleted && d.value && !sms[d.key])) continue;
       if (d.kind === 'tx') (d.deleted ? delTx.push(d.key) : putTx.push(d.value));
       else if (d.kind === 'kv' && KV_KEYS.includes(d.key)) await raw.set(d.key, d.value);
       else if (d.kind === 'sms' && !d.deleted && d.value) { sms[d.key] = d.value; smsNew = true; }
@@ -189,6 +189,7 @@ export const sync = {
   state,
   onChange: fn => listeners.add(fn),
   onRemote: null,
+  onInbox: null,
 
   async init() {
     state.key = (await db.get('syncKey')) || null;
@@ -351,17 +352,26 @@ export const sync = {
     set({ status: 'syncing', error: '' });
     try {
       // Pull first so a newer copy on the server is never overwritten by an older one here.
-      let changed = await pull();
+      // Once per device, replay the inbox to recover any previously skipped SMS.
+      // Keep local transaction metadata and dirty writes intact.
+      const repair = !(await db.get('smsInboxRepairV1'));
+      if (repair) state.cursor = null;
+      const changed = await pull();
+      if (repair) await raw.set('smsInboxRepairV1', true);
       if (first) await seed();
+      // Finance ingestion must run after its own successful pull, even if an
+      // optional Life/Coaching request fails or no new cursor rows arrive.
+      if (changed && sync.onRemote) await sync.onRemote();
+      else if (sync.onInbox) await sync.onInbox();
       await push();
       await pushLife();
-      changed = (await pullLife()) || changed;
+      let mirrorChanged = await pullLife();
       await pushCoach();
-      changed = (await pullCoach()) || changed;
+      mirrorChanged = (await pullCoach()) || mirrorChanged;
       state.lastSync = new Date().toISOString();
       await raw.set('syncLast', state.lastSync);
       set({ status: 'idle' });
-      if (changed && sync.onRemote) await sync.onRemote();
+      if (mirrorChanged && sync.onRemote) await sync.onRemote();
     } catch (e) {
       set({ status: navigator.onLine ? 'error' : 'offline', error: persian(e) });
     } finally {
