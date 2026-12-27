@@ -74,6 +74,7 @@ async function boot() {
   // Sync starts after the one-time fixes above, so they never overwrite another device's copy.
   await sync.init();
   sync.onRemote = reload;
+  sync.onInbox = absorbSms;
   await fixLifeDup0804();
   await fixBlu0807();
   await fixBlu0813();
@@ -137,7 +138,7 @@ async function refreshAll(btn) {
   await new Promise(r => setTimeout(r, Math.max(0, 600 - (Date.now() - t0))));
   btn.classList.remove('spin');
   if (!document.querySelector('.sheet')) render();
-  toast(ok ? `به‌روز شد، ${clock()}` : 'اینترنت در دسترس نیست؛ آخرین داده‌ها نمایش داده می‌شود');
+  toast(sync.state.key && sync.state.status === 'error' ? 'همگام‌سازی کامل نشد؛ دوباره تلاش کن' : ok ? `به‌روز شد، ${clock()}` : 'اینترنت در دسترس نیست؛ آخرین داده‌ها نمایش داده می‌شود');
 }
 const MARKET_KINDS = ['usd', 'eur', 'gold', 'silver'];
 const sigOf = t => msignal(t, S.market && S.market.macro);
@@ -181,9 +182,9 @@ async function reload() {
   S.settings = settings || {};
   S.rules = rules || { parties: {}, overrides: [] };
   S.history = history || null;
+  await absorbSms();
   refresh();
   render();
-  await absorbSms();
 }
 
 // Links from other apps (e.g. Life OS after a coaching session):
@@ -697,13 +698,15 @@ function smsGuess(s, ts) {
 
 function observedSms(s) {
   const explicit = bankSmsClassification(s);
-  const hint = explicit ? null : smsGuess(s, smsTs(s));
+  // A contextual suggestion is optional: it must never prevent bank evidence from being booked.
+  let hint = null;
+  if (!explicit) try { hint = smsGuess(s, smsTs(s)); } catch { /* leave pending for review */ }
   return { id: 'sms-' + s.id, ts: smsTs(s).toISOString(), amount: s.amount, dir: s.dir,
     desc: s.dir === 'out' ? 'برداشت بلو' : 'واریز بلو', type: null, cat: null, ctx: 'personal', cp: '', status: 'pending', ...explicit,
     src: 'sms', sms: s.id, smsObserved: smsEvidence(s), smsAuto: true, ...(hint ? { smsHint: hint } : {}), created: new Date().toISOString() };
 }
 function linkedSms(t, s) {
-  return { ...t, sms: s.id, smsObserved: smsEvidence(s), ...(t.bank || t.feeOf ? {} : { ts: smsTs(s).toISOString(), timeSet: true }) };
+  return { ...t, amount: s.amount, sms: s.id, smsObserved: smsEvidence(s), ...(t.bank || t.feeOf ? {} : { ts: smsTs(s).toISOString(), timeSet: true }) };
 }
 // Writing an observed SMS must not trigger guessed card fees or round-ups.
 async function writeSmsTx(list) {
@@ -714,7 +717,7 @@ async function writeSmsTx(list) {
   const by = new Map(S.tx.map(t => [t.id,t]));
   for (const t of list) by.set(t.id,t);
   S.tx = [...by.values()];
-  refresh();
+  try { refresh(); } catch { /* committed bank facts remain available even if learning fails */ }
 }
 let smsRunning = null;
 function absorbSms() {
@@ -724,13 +727,13 @@ function absorbSms() {
 }
 async function absorbSmsOnce() {
   if (!S.settings.startDate) return;
-  refresh();
   const done = { ...(S.settings.smsDone || {}) };
   const plan = planSmsIntake(sync.smsList(), S.tx, done, S.settings.startDate);
+  const previous = S.smsReviews || [];
   S.smsReviews = plan.actions.filter(a => a.kind === 'review');
   S.smsWaiting = plan.actions.length;
   // The phone is the intake writer. Tablet edits may be enabled for other tasks.
-  if (!canEdit() || isTablet()) { render(); return; }
+  if (!canEdit() || isTablet()) { if (plan.actions.length || previous.length) render(); return; }
   const put = [];
   for (const id of plan.old) done[id] = 'old';
   for (const a of plan.actions) {
@@ -740,12 +743,13 @@ async function absorbSmsOnce() {
   }
   await writeSmsTx(put);
   const gap = smsBalanceStatus(sync.smsList(), S.tx, S.settings);
-  if (put.length || plan.old.length || JSON.stringify(gap) !== JSON.stringify(S.settings.smsGap ?? null)) {
+  const gapChanged = JSON.stringify(gap) !== JSON.stringify(S.settings.smsGap ?? null);
+  if (put.length || plan.old.length || gapChanged) {
     S.settings.smsDone = done; S.settings.smsGap = gap;
     await saveSettings();
   }
   S.smsWaiting = S.smsReviews.length;
-  render();
+  if (put.length || plan.old.length || gapChanged || previous.length !== S.smsReviews.length) render();
 }
 function smsReviewInbox() {
   const L = S.smsReviews || [];
@@ -1828,7 +1832,7 @@ function listBento() {
     if (d >= day0) today += t.amount;
     if (d >= week0) week += t.amount;
   }
-  const n = pendingList().length;
+  const n = pendingList().length + (S.smsReviews || []).length;
   return `<section class="mini-bento">
     <div class="mb-tile dark"><div class="stripes"></div><p class="b-label">خرج امروز</p><p class="mb-num">${fmtShort(today)}</p></div>
     <div class="mb-tile"><p class="b-label">۷ روز اخیر</p><p class="mb-num">${fmtShort(week)}</p></div>
